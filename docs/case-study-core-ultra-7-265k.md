@@ -2,11 +2,41 @@
 
 Pavel Shago · 2026-10-16
 
-## TL;DR
+## Results
 
-On this 8P+12E Arrow Lake desktop, scx_A1349 at `2be151e` ("A1349 @2be151e" below) had three problems that the i7-1260P study either did not test or left open:
+scx_A1349 with this work ("A1349 new") against scx_A1349 at `2be151e`, the version on `main` before it ("A1349 @2be151e"), and EEVDF, the kernel default, on an 8P+12E Arrow Lake desktop. All numbers come from quiet-gated runs on Oct 14-16: the N = 6 suite (`results/20261014_163808`), 10 more stress rounds and 5 overload rounds.
 
-- **Interactive wake-ups behind CPU hogs:** p99 103-119 ms over five 60 s rounds, against 0.053 ms for EEVDF, the kernel default.
+**Score against EEVDF** (per level: geometric mean of five metric ratios; overall: geometric mean of the three levels; > 1 is better):
+
+| | Light | Moderate | Stress | Overall |
+| --- | --- | --- | --- | --- |
+| A1349 @2be151e | 1.005 | 1.385 | 1.758 | 1.347 |
+| **A1349 new** | 1.036 | 1.437 | 1.938 | **1.424** |
+| A1349 new (5 ms sync) | 1.050 | 1.437 | 1.969 | 1.438 |
+
+![Ratios vs EEVDF per level, A1349 @2be151e and A1349 new](img/k265-final-ratios.png)
+
+The chart shows the five scored metrics and the level score of the final suite for A1349 @2be151e and A1349 new. The table below adds the overload probe, migrations and the stress tail. "5 ms sync" is A1349 new with `--sync-wait-us 5000`: it scores slightly higher, but in dev runs it raised the max sysbench transaction latency from 3.5 ms to 10.5 ms (Finding 2), so 1 ms stays the default.
+
+| | A1349 new | A1349 @2be151e | EEVDF |
+| --- | --- | --- | --- |
+| sysbench TPS, light / moderate / stress (mean of 6) | 4,870 / 19,145 / 67,415 | 4,143 / 16,445 / 41,455 | 4,213 / 16,724 / 70,109 |
+| Wake-up p99 behind 40 CPU hogs (median of 5 rounds) | 0.71 ms | 105 ms | 0.053 ms |
+| Stress sysbench migrations/s (median of 6) | 3,181 | 1,073,212 | 1 |
+| Stress runs with a bimodal request-p99 tail (the i7's "bad mode"), of 16 | 0 | 0 | – |
+
+- **Better than A1349 @2be151e:** sysbench TPS 1.18× light, 1.16× moderate and 1.63× stress; wake-up p99 behind CPU hogs 148× lower (0.71 against 105 ms); 337× fewer migrations in stress sysbench.
+- **Costs against A1349 @2be151e:** light hackbench is 1% slower, and stress energy is 4% higher while completing 63% more sysbench transactions.
+- **Unchanged:** schbench at moderate and stress, where A1349 @2be151e already beat EEVDF: 1.66-1.67× the requests, request p99 3.1× better at moderate and 22× at stress.
+- **Still worse than EEVDF:** schbench wakeup p99 under load (0.94× moderate, 0.79× stress); wake-ups behind CPU hogs, 0.71 ms against 0.053 ms at p99 and 8.7-15.1 ms against 2.7-3.3 ms at worst, during the hogs' start-up; package power 7-8% higher under load; small losses in stress sysbench TPS (0.96×) and stress hackbench (0.97×).
+
+In short, A1349 new is the better choice over EEVDF for request-serving servers, and for OLTP-style servers below saturation (at 20 clients on 20 CPUs it is 4% behind EEVDF), and the worse one for latency-critical wake-ups, fair sharing between tenants and power-capped machines; see [Conclusions](#conclusions). The full new-against-old table is in [A1349 new against A1349 @2be151e](#a1349-new-against-a1349-2be151e).
+
+## What was wrong in A1349 @2be151e
+
+On this machine A1349 @2be151e had three problems that the i7-1260P study either did not test or left open:
+
+- **Interactive wake-ups behind CPU hogs:** p99 103-119 ms over five 60 s rounds, against 0.053 ms for EEVDF.
 - **Stress sysbench:** 0.59× of EEVDF. About 88% of enqueues fall below the budget floor into one global STARVED FIFO, and tasks migrate about a million times a second during stress sysbench (a system-wide count), against single digits under EEVDF.
 - **Light-load placement:** A1349 @2be151e picks prev_cpu if it is an idle P CPU, else the lowest-numbered idle P CPU, and reaches WAKE_SYNC handling only when no P CPU is idle.
 
@@ -17,27 +47,7 @@ Four changes, all inside the auction model, address these in A1349 new:
 3. a bounded sync handoff;
 4. a neutral new-task prior.
 
-`--idle-pick core` also becomes the default on non-SMT machines.
-
-**Final suite** (N = 6 full-length runs per level, every run quiet-gated). The overall score against EEVDF rises from **1.347 (A1349 @2be151e) to 1.424 (A1349 new)**, or 1.438 with `--sync-wait-us 5000`. The improvement is almost all sysbench:
-
-| Level | sysbench TPS, A1349 new / A1349 @2be151e | Ratio |
-| --- | --- | --- |
-| light | 4,870 vs 4,143 | 1.18× |
-| moderate | 19,145 vs 16,445 | 1.16× |
-| stress | 67,415 vs 41,455 | 1.63×, now 0.96× of EEVDF's 70,109 |
-
-schbench is unchanged from A1349 @2be151e apart from a 2% better stress request p99, and A1349 @2be151e already won big over EEVDF: request p99 3.1× better at moderate and 22× at stress, RPS 1.66-1.67×. What A1349 new still loses to EEVDF:
-
-- schbench wakeup p99 under load (0.94× moderate, 0.79× stress);
-- average package power, 5-9% higher under load;
-- wake-ups behind CPU hogs: p99 0.71 ms against 0.053 ms, and a max of 8.7-15.1 ms during the hogs' start-up against 2.7-3.3 ms. After start-up the delay stays within about one tick, and the p99 is about 150× better than A1349 @2be151e's 105 ms.
-
-Sixteen full-length stress runs each of EEVDF, A1349 @2be151e and A1349 new showed no bad mode. [A1349 new against A1349 @2be151e](#a1349-new-against-a1349-2be151e) has the full new-against-old table, and [Conclusions](#conclusions) says which workloads each scheduler suits.
-
-The same work generalises the model from two to up to four capacity tiers and makes the loader detect Apple P/E clusters; see [apple-m4-m6.md](apple-m4-m6.md).
-
-![Ratios vs EEVDF per level, A1349 @2be151e and A1349 new](img/k265-final-ratios.png)
+`--idle-pick core` also becomes the default on non-SMT machines. The same work generalises the model from two to up to four capacity tiers and makes the loader detect Apple P/E clusters; see [apple-m4-m6.md](apple-m4-m6.md).
 
 ## Hardware & setup
 
@@ -183,7 +193,7 @@ Each measurement's `meta.json` records the foreign CPU it actually saw. All 72 g
 
 The stress tail and the overload rounds followed the suite behind the same gate. Tail round 1 ran on Oct 14. Round 2's EEVDF run then waited 9.5 hours for the gate and exited with rc=120 and no data, probably because the disk had filled up: the journal shows `No space left on device` at 01:39 and 02:33 that night, and 120 is Python's exit code for a failed flush at exit. After a reboot on Oct 16, `tune.py --resume` kept round 1 and re-ran rounds 2-10 in the same seeded order, and the overload rounds followed (`results/adhoc_k265/scripts/campaign_resume.sh`). All 30 tail runs and 15 overload runs completed.
 
-## Final results
+## Final suite per level
 
 `results/20261014_163808`; means of 6 runs (95% CIs in the `summarize.py` output). Each cell is A1349 new / EEVDF, then the ratio oriented so > 1 favours A1349 new. The last two columns give the same ratio for A1349 new (5 ms sync) and for A1349 @2be151e. Power and energy are RAPL package figures over the workload phases. They are not part of the score.
 
@@ -196,7 +206,7 @@ The stress tail and the overload rounds followed the suite behind the same gate.
 | schbench avg RPS | 587 / 592 (0.99) | 0.99 | 0.99 |
 | schbench request p99 | 8.47 / 8.46 ms (1.00) | 1.00 | 1.00 |
 | schbench wakeup p99 | 170 / 180 µs (1.06) | 1.06 | 1.06 |
-| avg power | 60.1 / 60.9 W | | |
+| avg power | 60.6 / 62.1 W | | |
 | **Level score** | **1.036** | 1.050 | 1.005 |
 
 **Moderate**
@@ -208,7 +218,7 @@ The stress tail and the overload rounds followed the suite behind the same gate.
 | schbench avg RPS | 8,570 / 5,142 (1.67) | 1.67 | 1.67 |
 | schbench request p99 | 10.86 / 33.30 ms (3.07) | 3.07 | 3.07 |
 | schbench wakeup p99 | 3.10 / 2.91 ms (0.94) | 0.94 | 0.94 |
-| avg power | 162.6 / 149.7 W | | |
+| avg power | 163.2 / 150.7 W | | |
 | **Level score** | **1.437** | 1.437 | 1.385 |
 
 **Stress**
@@ -220,7 +230,7 @@ The stress tail and the overload rounds followed the suite behind the same gate.
 | schbench avg RPS | 8,624 / 5,201 (1.66) | 1.66 | 1.66 |
 | schbench request p99 | 23.5 / 528.1 ms (22.4) | 22.4 | 22.0 |
 | schbench wakeup p99 | 16.7 / 13.2 ms (0.79) | 0.79 | 0.79 |
-| avg power | 192.1 / 183.3 W | | |
+| avg power | 196.2 / 183.3 W | | |
 | **Level score** | **1.938** | 1.969 | 1.758 |
 
 | | Light | Moderate | Stress | Overall |
@@ -241,7 +251,7 @@ The stress tail and the overload rounds followed the suite behind the same gate.
 | A1349 @2be151e | 39.9k-42.0k | 8,549-8,657 | 23.0-24.2 ms | 15.8-17.1 ms |
 | A1349 new | 67.0k-68.5k | 8,602-8,659 | 22.9-23.8 ms | 16.0-17.1 ms |
 
-Zero bad runs in 16 puts the bad-mode rate below 17% at 95% confidence, against 39% from the suite's 6 runs alone. The tail's stress scores (medians: 1.919 for A1349 new, 1.744 for A1349 @2be151e) match the suite's 1.938 and 1.758. One ratio moved. EEVDF's stress RPS was higher in the tail (median 5,733 against 5,185 in the suite) while A1349 new's was not (8,656 against 8,630), so A1349 new's RPS ratio there is 1.51× instead of 1.66×. Tail rounds 2-10 ran in a fresh boot at a median of 0.004 CPUs of foreign load, against about 0.07 during the suite, and every scheduler's median stress TPS was 0.5-1.1% higher there. A1349 @2be151e's low of 39.9k is tail round 1, at 0.29 CPUs of foreign load; its rounds 2-10 ran at 41.7k-42.0k.
+Zero bad runs in 16 puts the bad-mode rate below 17% at 95% confidence (one-sided), against 39% from the suite's 6 runs alone. The tail's stress scores, from the per-metric medians of its 10 rounds (1.919 for A1349 new, 1.744 for A1349 @2be151e), match the suite's 1.938 and 1.758. One ratio moved. EEVDF's stress RPS was higher in the tail (median 5,733 against 5,185 in the suite) while A1349 new's was not (8,656 against 8,630), so A1349 new's RPS ratio there is 1.51× instead of 1.66×. Tail rounds 2-10 ran in a fresh boot at a median of 0.004 CPUs of foreign load, against about 0.07 during the suite, and every scheduler's median stress TPS was 0.5-1.1% higher there. A1349 @2be151e's low of 39.9k is tail round 1, at 0.29 CPUs of foreign load; its rounds 2-10 ran at 41.7k-42.0k.
 
 ## Where A1349 new wins and loses against EEVDF
 
@@ -270,7 +280,7 @@ The remaining wakeup-tail loss under load is FIFO rotation among equal-φ schben
 
 ## Fairness: A1349 is not proportional-share
 
-One nice-0 CPU hog among 160 φ > 0 schbench workers on 20 CPUs got 1.82 s of CPU in 14 s under EEVDF, close to an even split (280 CPU·s over 165 threads is about 1.7 s). Under the new code (dev builds v8 and v9) it got 0.34-0.37 s. A1349 @2be151e was not measured. A φ ≤ 0 task loses every auction against positive bids, so it runs only through the 500 ms tier age bound plus the STARVED bound. That is the liveness backstop, not a share. Unlike in the i7 runs, the tier age bound does fire here (`demote` 2-15 per light or moderate run). Nice values act through φ, where the value term 2w is set against 1024 per quantum of length, and through the budget size (B_max = 16w), not as proportional CPU shares. A1349 implements no `ops.cgroup_*`, so cgroup `cpu.weight` is ignored.
+One nice-0 CPU hog among 160 φ > 0 schbench workers on 20 CPUs got 1.82 s of CPU in 14 s under EEVDF, close to an even split (280 CPU·s over 165 threads is about 1.7 s). Under the new code (dev builds v8 and v9) it got 0.34-0.37 s. A1349 @2be151e was not measured. A φ ≤ 0 task loses every auction against positive bids, so it runs only through the 500 ms tier age bound plus the STARVED bound. That is the liveness backstop, not a share. Unlike in the i7 runs, the tier age bound does fire here under A1349 new (`demote` 2-15 per light or moderate run; 0 in every A1349 @2be151e run). Nice values act through φ, where the value term 2w is set against 1024 per quantum of length, and through the budget size (B_max = 16w), not as proportional CPU shares. A1349 implements no `ops.cgroup_*`, so cgroup `cpu.weight` is ignored.
 
 ## A1349 new against A1349 @2be151e
 
@@ -298,7 +308,7 @@ The other measurements:
 | Stress tail, 16 runs each | no bad mode, 67.0k-68.5k TPS | no bad mode, 39.9k-42.0k TPS | Both stable |
 | CPU share of one hog among 160 schbench workers | 0.34-0.37 s of 14 s | not measured | Unknown (EEVDF: 1.82 s) |
 
-Against its own old version, A1349 new loses only 1% of light hackbench time and 4% of stress energy, the latter while completing 63% more stress sysbench transactions.
+Against its own old version, A1349 new is 1% slower on light hackbench and uses 4% more energy at stress, while completing 63% more stress sysbench transactions.
 
 ## Conclusions
 
@@ -311,9 +321,9 @@ A1349 new suits:
 
 It suits less well than EEVDF:
 
-- **Latency-critical wake-ups** such as audio, input handling or control loops. Wakeup p99 under load is 0.94× (moderate) and 0.79× (stress) of EEVDF, and behind CPU hogs it is 0.71 ms against 0.053 ms. Revocation is tick-bound, so on a `HZ=250` kernel such as newsahi the bound grows to one or two 4 ms ticks.
-- **Fair sharing between tenants or batch jobs.** A1349 is not proportional-share: a CPU hog among positive bidders got about a fifth of an even share, and cgroup `cpu.weight` is ignored. It does not suit container hosts or anything that relies on CPU weights or quotas.
-- **Energy-bound machines.** Package power is 5-9% higher than EEVDF's under load.
+- **Latency-critical wake-ups** such as audio, input handling or control loops. Wakeup p99 under load is 0.94× (moderate) and 0.79× (stress) of EEVDF, and behind CPU hogs it is 0.71 ms against 0.053 ms. Revocation is tick-bound, so on a `HZ=250` kernel such as the stock newsahi Asahi kernel (the fragment in [newsahi-sched_ext.config](newsahi-sched_ext.config) switches it to `HZ=1000`) the bound grows to one or two 4 ms ticks.
+- **Fair sharing between tenants or batch jobs.** A1349 is not proportional-share: a CPU hog among positive bidders got about a fifth of an even share (ad-hoc runs of dev builds v8 and v9), and cgroup `cpu.weight` is ignored. It does not suit container hosts or anything that relies on CPU weights or quotas.
+- **Power-capped machines.** Package power is 7-8% higher than EEVDF's under load. The sysbench and schbench phases have a fixed length and A1349 new completes more work in them, so energy per unit of work was not measured.
 
 ## Review
 
