@@ -1594,7 +1594,8 @@ def collect(args):
     if sched_ext_start["state"] not in ("disabled", "unsupported"):
         print(f"sched_ext scheduler root/ops={sched_ext_start['ops']!r} is still "
               f"attached (state '{sched_ext_start['state']}'), probably leaked by a "
-              f"previous run; stop it before measuring '{scheduler}'", file=sys.stderr)
+              f"previous run or started by scx_A1349.service; stop it before measuring "
+              f"'{scheduler}' (sudo systemctl stop scx_A1349)", file=sys.stderr)
         return 1
     if expect_scx and sched_ext_start["state"] == "unsupported":
         print(f"Kernel has no sched_ext ({SCHED_EXT_SYSFS} missing); "

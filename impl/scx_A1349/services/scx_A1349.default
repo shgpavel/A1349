@@ -1,0 +1,3 @@
+# Extra flags for scx_A1349; `scx_A1349 --help` lists them. Empty runs the
+# built-in defaults. Example: SCX_A1349_FLAGS="--sync-wait-us 5000"
+SCX_A1349_FLAGS=""

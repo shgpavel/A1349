@@ -7,3 +7,11 @@ schedulers related research papers and implementations
 
 #### Platforms
 - [Apple M4 and M6](docs/apple-m4-m6.md) — N-tier model, device-tree tier detection, arm64 build, newsahi kernel config, emulated 4P+6E and three-tier runs
+
+#### Running scx_A1349 at boot
+```
+make -C impl/scx_A1349
+sudo make -C impl/scx_A1349 install-service
+sudo systemctl enable --now scx_A1349
+```
+This installs `/usr/local/bin/scx_A1349`, `/etc/systemd/system/scx_A1349.service` and, if missing, `/etc/default/scx_A1349`, where `SCX_A1349_FLAGS` takes extra flags. If the kernel ejects the scheduler, systemd restarts it after 1 s and gives up after 5 starts in 60 s, which leaves the kernel default (EEVDF) running. Stop the service before running the benchmarks (`sudo systemctl stop scx_A1349`): the harness refuses to measure while another sched_ext scheduler is attached. `sudo make -C impl/scx_A1349 uninstall-service` removes the unit and the binary.

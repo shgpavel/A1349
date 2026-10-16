@@ -176,6 +176,30 @@ clean:
 install: all
 	$(MAKE) -C $(ROOT_SRC_DIR)/scheds/c install
 
-.PHONY: all vmlinux-h scheds-c test-topology arm64-check arm64-bpf clean install $(C_SCHEDS)
+BINDIR      ?= /usr/local/bin
+UNITDIR     ?= /etc/systemd/system
+DEFAULTDIR  ?= /etc/default
+SERVICE_SRC := $(ROOT_SRC_DIR)/services
+
+# Installs the already built binary, so `sudo make install-service` never
+# builds as root.
+install-service:
+	@test -x $(SCHED_OBJ_DIR)/scx_A1349 || { \
+		echo "install-service: $(SCHED_OBJ_DIR)/scx_A1349 not built, run make first" >&2; \
+		exit 1; }
+	install -Dm755 $(SCHED_OBJ_DIR)/scx_A1349 $(DESTDIR)$(BINDIR)/scx_A1349
+	sed 's|@BINDIR@|$(BINDIR)|' $(SERVICE_SRC)/scx_A1349.service | \
+		install -Dm644 /dev/stdin $(DESTDIR)$(UNITDIR)/scx_A1349.service
+	test -e $(DESTDIR)$(DEFAULTDIR)/scx_A1349 || \
+		install -Dm644 $(SERVICE_SRC)/scx_A1349.default $(DESTDIR)$(DEFAULTDIR)/scx_A1349
+	$(if $(DESTDIR),,systemctl daemon-reload)
+
+uninstall-service:
+	$(if $(DESTDIR),,-systemctl disable --now scx_A1349.service)
+	rm -f $(DESTDIR)$(UNITDIR)/scx_A1349.service $(DESTDIR)$(BINDIR)/scx_A1349
+	$(if $(DESTDIR),,systemctl daemon-reload)
+
+.PHONY: all vmlinux-h scheds-c test-topology arm64-check arm64-bpf clean install \
+	install-service uninstall-service $(C_SCHEDS)
 
 endif
