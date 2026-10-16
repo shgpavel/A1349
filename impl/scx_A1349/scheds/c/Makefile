@@ -17,6 +17,7 @@ endif
 C_SCHEDS := scx_A1349
 
 ALL_SCHEDS := $(addprefix $(OBJ_DIR)/,$(C_SCHEDS))
+TOPO_OBJ   := $(OBJ_DIR)/topology.o
 
 INSTALL_DIR ?= /usr/local/bin
 
@@ -26,10 +27,14 @@ $(C_SCHEDS): %: $(OBJ_DIR)/% ;
 
 %: %.c
 
-$(addprefix $(OBJ_DIR)/,$(C_SCHEDS)): $(OBJ_DIR)/%: $(SRC_DIR)/%.c $(OBJ_DIR)/%.bpf.skel.h
+$(addprefix $(OBJ_DIR)/,$(C_SCHEDS)): $(OBJ_DIR)/%: $(SRC_DIR)/%.c $(OBJ_DIR)/%.bpf.skel.h $(TOPO_OBJ)
 	@echo "Building scheduler: $@"
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $< -o $@ $(LIBBPF_DEPS) $(THREAD_DEPS) -lm
+	$(CC) $(CFLAGS) $< $(TOPO_OBJ) -o $@ $(LIBBPF_DEPS) $(THREAD_DEPS) -lm
+
+$(TOPO_OBJ): $(SRC_DIR)/topology.c $(SRC_DIR)/topology.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
 
 $(OBJ_DIR)/%.bpf.skel.h: $(OBJ_DIR)/%.bpf.o
 	@echo "Generating skeleton: $@"
@@ -43,6 +48,10 @@ $(OBJ_DIR)/%.bpf.o: $(SRC_DIR)/%.bpf.c
 
 # Header shared by the BPF program and its loader.
 $(OBJ_DIR)/scx_A1349.bpf.o $(OBJ_DIR)/scx_A1349: $(SRC_DIR)/scx_A1349.h
+$(OBJ_DIR)/scx_A1349: $(SRC_DIR)/topology.h
+
+# Changes whenever the per-build vmlinux.h does (see ../../Makefile).
+$(OBJ_DIR)/scx_A1349.bpf.o: $(VMLINUX_STAMP)
 
 install: $(ALL_SCHEDS)
 	@echo "Installing schedulers to $(INSTALL_DIR)"
@@ -53,6 +62,6 @@ install: $(ALL_SCHEDS)
 	done
 
 clean:
-	rm -f $(OBJ_DIR)/*.bpf.o $(OBJ_DIR)/*.bpf.skel.h $(ALL_SCHEDS)
+	rm -f $(OBJ_DIR)/*.bpf.o $(OBJ_DIR)/*.bpf.skel.h $(ALL_SCHEDS) $(TOPO_OBJ)
 
 .PHONY: all install clean
