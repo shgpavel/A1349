@@ -28,41 +28,62 @@
 #define STARVED_WAIT_SLICES_DEF 5u
 #define CLUSTER_WAIT_SLICES_DEF 25u
 #define W_BAR_EWMA_DEN_DEF      16u
+#define REVOKE_MIN_US_DEF       1000u
+#define REVOKE_DEF              1u
+#define FD_DISPATCH_DEF         1u
+#define NEUTRAL_PRIOR_DEF       1u
+#define SYNC_LOCAL_DEF          1u
+#define SYNC_WAIT_US_DEF        1000u
+#define TIE_K_DEF               0u
+
+#define MAX_TIERS           4u
+#define MAX_CPUS            512u
 
 enum idle_pick_mode {
 	IDLE_PICK_PSCAN,
 	IDLE_PICK_CORE,
 };
 
+enum cpuperf_mode {
+	CPUPERF_MAX,
+	CPUPERF_UTIL,
+};
+
 /*
- * Userspace-owned configuration (RO from BPF).  Refreshed periodically by
- * the loader.  No estimator state lives here.
+ * Userspace-owned configuration (RO from BPF), written by the loader before
+ * attach.  Tier 0 is the fastest; tier_cap is the mean capacity of a tier.
+ * No estimator state lives here.
  */
 struct auction_ctx {
-	__u32 max_capacity;          /* η_P (max cpu_capacity)  */
-	__u32 min_capacity;          /* η_E (min cpu_capacity)  */
-	__u32 cost_p;                /* c_P                     */
-	__u32 cost_e;                /* c_E                     */
-	__u32 p_core_count;          /* K_P                     */
-	__u32 e_core_count;          /* K_E                     */
+	__u32 nr_tiers;
+	__u32 nr_ranked;
+	__u32 tier_cap[MAX_TIERS];
+	__u32 tier_cost[MAX_TIERS];
+	__u32 tier_cpus[MAX_TIERS];
 };
 
 /* Per-CPU event counters (stats map), summed by the loader. */
 enum auction_stat {
-	STAT_ENQ_P,          /* enqueued on AUCTION_DSQ_P               */
-	STAT_ENQ_E,          /* enqueued on AUCTION_DSQ_E               */
+	STAT_ENQ_T0,         /* enqueued on the tier-0 (P) DSQ          */
+	STAT_ENQ_T1,
+	STAT_ENQ_T2,
+	STAT_ENQ_T3,
 	STAT_ENQ_STARVED,    /* budget floor hit at enqueue             */
-	STAT_SPILL,          /* P→E spill                               */
+	STAT_SPILL,          /* spill to a slower tier                  */
 	STAT_PIN,            /* wake-up pinned to idle prev_cpu         */
 	STAT_DIRECT_IDLE,    /* select_cpu direct dispatch to idle CPU  */
 	STAT_AUCTION_WIN,    /* auction winner dispatched               */
 	STAT_EXILE,          /* auction winner could not pay → STARVED  */
 	STAT_KEEP_PREV,      /* incumbent won against the queue head    */
-	STAT_STEAL,          /* cross-cluster steal                     */
+	STAT_STEAL,          /* cross-tier steal                        */
 	STAT_STARVED_AGED,   /* STARVED head served by the age bound    */
-	STAT_STARVED_IDLE,   /* STARVED served because clusters empty   */
-	STAT_DEMOTE,         /* cluster DSQ wait bound hit → STARVED    */
+	STAT_STARVED_IDLE,   /* STARVED served because tiers are empty  */
+	STAT_DEMOTE,         /* tier DSQ wait bound hit → STARVED       */
 	STAT_NO_CTX,         /* enqueue without task ctx → global DSQ   */
+	STAT_REVOKE,
+	STAT_FD_SERVE,
+	STAT_TIE_LOCAL,
+	STAT_SYNC_HANDOFF,
 	STAT_NR,
 };
 
