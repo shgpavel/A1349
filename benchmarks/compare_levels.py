@@ -26,6 +26,8 @@ matplotlib.rcParams["ps.fonttype"] = 42
 import matplotlib.pyplot as plt
 import matplotlib.patheffects as pe
 
+import sched_colors  # noqa: E402
+
 CI_LEVEL = 0.95
 WORKLOAD_PHASES = ("hackbench", "sysbench", "schbench")
 
@@ -78,7 +80,7 @@ ONESHOT_METRICS = [
 
 
 def color_for(s):
-    return SCHED_COLORS.get(s, "#7f7f7f")
+    return sched_colors.color(s, SCHED_COLORS)
 
 
 def label_for(s):
@@ -546,6 +548,7 @@ def main():
 
     print(f"Levels: {levels}")
     print(f"Schedulers: {scheds}")
+    sched_colors.register(scheds, SCHED_COLORS)
     print(f"Output: {output_dir}")
 
     # Grouped bars + line-vs-level for each metric

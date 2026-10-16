@@ -25,6 +25,8 @@ matplotlib.rcParams["ps.fonttype"] = 42
 import matplotlib.pyplot as plt
 import matplotlib.patheffects as pe
 
+import sched_colors  # noqa: E402
+
 # ---------------------------------------------------------------------------
 # Color scheme per scheduler
 # ---------------------------------------------------------------------------
@@ -109,7 +111,7 @@ THROUGHPUT_PLOTS = [
 
 
 def color_for(sched):
-    return SCHED_COLORS.get(sched, "#7f7f7f")
+    return sched_colors.color(sched, SCHED_COLORS)
 
 
 def label_for(sched):
@@ -799,6 +801,7 @@ def main():
     else:
         scheds = schedulers_in(data)
     print(f"Schedulers: {', '.join(scheds)}")
+    sched_colors.register(scheds, SCHED_COLORS)
     print(f"Total rows: {len(data)}")
     print(f"Generating plots in {output_dir}/...")
 

@@ -6,12 +6,23 @@ Per run, scheduler order is randomized to avoid temporal bias (thermals,
 background daemons). After all runs, per-(level,sched) CSVs are aggregated
 into mean/std/Student's t 95% CI. Per-level plots + cross-level comparative
 plots are generated.
+
+The schedulers are SCHEDULERS below unless --sched is given, once per
+scheduler:
+    --sched default                                      the kernel scheduler
+    --sched 'LABEL[:OPS]=PATH [FLAGS...]'                a sched_ext binary
+e.g. --sched default --sched 'scx_A1349=impl/scx_A1349/build/scheds/c/scx_A1349 -v'.
+The session's scheduler set (binary sha256, flags) is written to
+results/<session>/suite.json; every run's meta.json records it too.
 """
 
 import argparse
 import atexit
+import json
 import os
 import random
+import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -19,6 +30,8 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+
+import collect
 
 DEFAULT_LEVELS = ["light", "moderate", "stress"]
 
@@ -32,6 +45,9 @@ SCHEDULERS = [
     #("LAVD", None, "lavd"),  # binary filled in from --lavd-bin
     ("scx_A1349", "impl/scx_A1349/build/scheds/c/scx_A1349", "scx_A1349"),
 ]
+
+# sched_ext ops name per binary file name, for --sched entries without ':OPS'.
+KNOWN_OPS = {"scx_A1349": "scx_A1349", "scx_eevdf": "eevdf", "scx_lavd": "lavd"}
 
 
 def run(cmd):
@@ -103,6 +119,93 @@ def resolve(repo_root, s):
     return p.resolve()
 
 
+def parse_sched(spec, repo_root, known_ops=KNOWN_OPS):
+    """One --sched value -> (label, binary Path or None, flags, ops or None).
+
+    'default' is the kernel scheduler. Otherwise 'LABEL[:OPS]=PATH [FLAGS...]',
+    split like a shell command line; a relative PATH is relative to the repo.
+    OPS is the sched_ext ops name collect.py checks the binary attaches as;
+    without it, known_ops ({binary file name: ops}) is consulted, else any
+    ops name is accepted.
+    """
+    if spec.strip() == "default":
+        return "default", None, [], None
+    head, sep, cmd = spec.partition("=")
+    label, _, ops = head.strip().partition(":")
+    try:
+        words = shlex.split(cmd)
+    except ValueError as e:
+        raise ValueError(f"--sched {spec!r}: {e}") from None
+    if not sep or not words or not re.fullmatch(r"[\w.+-]+", label):
+        raise ValueError(f"--sched {spec!r}: expected 'default' or "
+                         f"'LABEL[:OPS]=PATH [FLAGS...]' (LABEL of [A-Za-z0-9_.+-])")
+    if label == "default":
+        raise ValueError(f"--sched {spec!r}: label 'default' is the kernel scheduler")
+    path = resolve(repo_root, words[0])
+    if not ops:
+        ops = known_ops.get(path.name)
+    return label, path, words[1:], ops or None
+
+
+def impl_dir_of(binary):
+    """impl/<name> of a binary built in some checkout's impl/<name>/build/,
+    else None."""
+    parts = binary.parts
+    for i in range(len(parts) - 2):
+        if parts[i] == "impl" and "build" in parts[i + 2:]:
+            return Path(*parts[:i + 2])
+    return None
+
+
+def impl_sources(impl_dir):
+    """C sources, headers and Makefiles an impl/ scheduler is built from: its
+    Makefile and scheds/ (not build/, not symlinks such as the vmlinux.h
+    link; lib/ isn't linked in)."""
+    top = impl_dir / "Makefile"
+    if top.is_file():
+        yield top
+    scheds = impl_dir / "scheds"
+    for d, dirs, files in os.walk(scheds if scheds.is_dir() else impl_dir):
+        dirs[:] = [x for x in dirs if x != "build" and not x.startswith(".")]
+        for f in files:
+            p = Path(d, f)
+            if (p.suffix in (".c", ".h") or f == "Makefile") and not p.is_symlink():
+                yield p
+
+
+def warn_if_stale(binary, sources, repo_root):
+    """Print a loud warning to stderr if binary is older than any of sources
+    (a binary not rebuilt after a pull measures old code). Returns the
+    number of newer sources."""
+    try:
+        built = binary.stat().st_mtime
+    except OSError:
+        return 0
+    newer = []
+    for src in sources:
+        try:
+            if src.stat().st_mtime > built:
+                newer.append(src)
+        except OSError:
+            pass
+    if newer:
+        newest = max(newer, key=lambda q: q.stat().st_mtime)
+
+        def show(q):
+            try:
+                rel = q.relative_to(repo_root)
+            except ValueError:
+                rel = q
+            when = datetime.fromtimestamp(q.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+            return f"{rel} ({when})"
+
+        print(f"\n!!! WARNING: STALE BINARY {show(binary)}\n"
+              f"!!! is older than {len(newer)} of its source files, newest {show(newest)}.\n"
+              f"!!! Rebuild it, or this session measures old code.\n",
+              file=sys.stderr, flush=True)
+    return len(newer)
+
+
 def collect_one(
     py,
     collect_py,
@@ -119,6 +222,8 @@ def collect_one(
     warmup,
     output_dir,
     sysbench_db,
+    sched_args=(),
+    extra_args=(),
 ):
     output_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -147,6 +252,9 @@ def collect_one(
         cmd.extend(["--sched-bin", str(sched_bin)])
         if sched_ops is not None:
             cmd.extend(["--sched-ops", sched_ops])
+        if sched_args:
+            cmd.append(f"--sched-args={shlex.join(sched_args)}")
+    cmd.extend(extra_args)
     run(cmd)
 
 
@@ -182,7 +290,16 @@ def main():
     ap.add_argument(
         "--scheds", default=None, help="Comma-separated subset of schedulers (default: all)"
     )
+    ap.add_argument(
+        "--sched", action="append", default=[], metavar="'LABEL[:OPS]=PATH [FLAGS...]'",
+        help="Scheduler to run instead of SCHEDULERS, repeatable: 'default' for the "
+             "kernel scheduler, else a label, optionally ':' + its sched_ext ops name, "
+             "'=', the binary and its flags (shell-quoted, one argument)",
+    )
     ap.add_argument("--seed", type=int, default=None, help="Random seed for scheduler ordering")
+    collect.add_quiet_gate_args(ap)
+    ap.add_argument("--dry-run", action="store_true",
+                    help="Print the scheduler set and the plan, check binaries, run nothing")
     args = ap.parse_args()
 
     rng = random.Random(args.seed)
@@ -196,7 +313,7 @@ def main():
     sl_bin = bench_dir / "build" / "sched_latency"
     lavd_bin = resolve(repo_root, args.lavd_bin)
 
-    # Build scheduler list with resolved paths
+    # Build scheduler list with resolved paths: (label, binary, flags, ops)
     scheds = []
     for label, relpath, ops in SCHEDULERS:
         if label == "LAVD":
@@ -205,7 +322,17 @@ def main():
             path = None
         else:
             path = repo_root / relpath
-        scheds.append((label, path, ops))
+        scheds.append((label, path, [], ops))
+
+    if args.sched:
+        known_ops = {**KNOWN_OPS, lavd_bin.name: "lavd"}
+        try:
+            scheds = [parse_sched(spec, repo_root, known_ops) for spec in args.sched]
+        except ValueError as e:
+            ap.error(str(e))
+        dup = sorted({s[0] for s in scheds if [t[0] for t in scheds].count(s[0]) > 1})
+        if dup:
+            ap.error(f"--sched labels must be unique: {', '.join(dup)}")
 
     if args.scheds:
         wanted = set(args.scheds.split(","))
@@ -213,8 +340,16 @@ def main():
 
     levels = [lv.strip() for lv in args.levels.split(",") if lv.strip()]
 
-    # Sanity: binaries exist
-    missing = [str(p) for _, p, _ in scheds if p is not None and not p.is_file()]
+    # Sanity: binaries exist, and the impl/ ones are newer than their sources
+    stale = {}
+    for label, p, _, _ in scheds:
+        src = impl_dir_of(p) if p is not None and p.is_file() else None
+        if src is not None:
+            stale[label] = warn_if_stale(p, impl_sources(src), repo_root)
+    if sl_bin.is_file():
+        warn_if_stale(sl_bin, [bench_dir / "sched_latency.bpf.c", bench_dir / "sched_latency.c",
+                               bench_dir / "Makefile"], repo_root)
+    missing = [str(p) for _, p, _, _ in scheds if p is not None and not p.is_file()]
     if not sl_bin.is_file():
         missing.append(str(sl_bin))
     if missing:
@@ -243,6 +378,9 @@ def main():
     print(f"Runs:        {args.runs}")
     print(f"Levels:      {levels}")
     print(f"Schedulers:  {[s[0] for s in scheds]}")
+    for label, path, flags, ops in scheds:
+        if path is not None:
+            print(f"  {label:<14} {shlex.join([str(path), *flags])}  (ops {ops or 'any'})")
     print(f"Results:     {results_root}")
     print(f"Plots:       {plots_root}")
     print(
@@ -250,6 +388,28 @@ def main():
         f"{sysbench_db['host']}:{sysbench_db['port']}/{sysbench_db['name']} "
         f"(tables={sysbench_db['tables']} size={sysbench_db['table_size']})"
     )
+
+    suite = {
+        "session": session,
+        "argv": sys.argv,
+        "runs": args.runs,
+        "levels": levels,
+        "seed": args.seed,
+        "quiet_gate": collect.quiet_gate_argv(args),
+        "schedulers": [
+            {"label": label, "path": str(path) if path else None,
+             "sha256": collect.file_sha256(path) if path else None,
+             "flags": flags, "ops": ops, "stale_sources": stale.get(label, 0)}
+            for label, path, flags, ops in scheds
+        ],
+        "sched_latency": {"path": str(sl_bin), "sha256": collect.file_sha256(sl_bin)},
+    }
+    if args.dry_run:
+        print(json.dumps(suite, indent=2))
+        print("Dry run: nothing started.")
+        return 0
+    results_root.mkdir(parents=True, exist_ok=True)
+    (results_root / "suite.json").write_text(json.dumps(suite, indent=2))
 
     prime_sudo()
 
@@ -281,7 +441,7 @@ def main():
             print(f"Plan-boundary cooldown {args.cooldown}s...", flush=True)
             time.sleep(args.cooldown)
 
-        for i, (label, sched_bin, sched_ops) in enumerate(order):
+        for i, (label, sched_bin, sched_args, sched_ops) in enumerate(order):
             if i > 0 and args.cooldown > 0:
                 print(f"Cooldown {args.cooldown}s...", flush=True)
                 time.sleep(args.cooldown)
@@ -310,6 +470,8 @@ def main():
                     args.warmup,
                     out,
                     sysbench_db,
+                    sched_args=sched_args,
+                    extra_args=collect.quiet_gate_argv(args),
                 )
             except subprocess.CalledProcessError as e:
                 failed.append((level, run_idx, label, e.returncode, out))

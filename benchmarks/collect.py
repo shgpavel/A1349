@@ -9,14 +9,17 @@ scheduler binary and the sched_latency BPF tool) are spawned under sudo.
 Usage:
     python3 collect.py --scheduler default --duration 300 --interval 1 --output results/
     python3 collect.py --scheduler scx_EEVDF --sched-bin ../impl/scx_EEVDF/build/scheds/c/scx_eevdf --sched-ops eevdf --duration 300
+    python3 collect.py --scheduler scx_A1349 --sched-bin ../impl/scx_A1349/build/scheds/c/scx_A1349 --sched-args='-v --slice-us 20000'
     python3 collect.py --probe
 """
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -33,6 +36,14 @@ def sudo_prefix():
     if os.geteuid() == 0:
         return []
     return ["sudo", "--preserve-env=PATH"]
+
+
+def read_sysfs(path):
+    """Stripped contents of a sysfs/procfs file, None if unreadable or missing."""
+    try:
+        return Path(path).read_text(errors="replace").strip()
+    except OSError:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -282,6 +293,112 @@ class RaplSource:
         self.prev = total_uj
         self.prev_time = now
         return result
+
+
+# ---------------------------------------------------------------------------
+# Metric source: hwmon power sensor (no RAPL: Apple Silicon under Asahi, ...)
+# ---------------------------------------------------------------------------
+
+
+class HwmonPowerSource:
+    """System power from a hwmon power*_input sensor (microwatts), used when
+    RAPL is missing.
+
+    Picks a sensor labelled "Total System Power" (Asahi's macsmc_hwmon on
+    Apple Silicon exposes the SMC's PSTR key under that label), else the
+    first power sensor of macsmc_hwmon labelled like system/total power.
+    The sensor reads instantaneous power, so a background thread samples it
+    every `period` s and integrates it (trapezoids); read() then reports the
+    energy and mean power since the previous read, the same columns
+    RaplSource fills.
+    """
+
+    HWMON = Path("/sys/class/hwmon")
+    TOTAL_RE = re.compile(r"total\s+system\s+power", re.I)
+    SYSTEM_RE = re.compile(r"system|total", re.I)
+
+    def __init__(self, path=None, period=0.1):
+        self.path = Path(path) if path else self._discover()
+        self.period = period
+        self._lock = threading.Lock()
+        self._joules = 0.0
+        self._t = None
+        self._stop = threading.Event()
+        self._thread = None
+        self.prev = None
+        self.prev_time = None
+
+    @classmethod
+    def _discover(cls):
+        best = None
+        for hw in sorted(cls.HWMON.glob("hwmon*")):
+            macsmc = read_sysfs(hw / "name") == "macsmc_hwmon"
+            for inp in sorted(hw.glob("power*_input")):
+                label = read_sysfs(inp.with_name(inp.name.replace("_input", "_label"))) or ""
+                if cls.TOTAL_RE.search(label):
+                    rank = 0
+                elif macsmc and cls.SYSTEM_RE.search(label):
+                    rank = 1
+                else:
+                    continue
+                if best is None or rank < best[0]:
+                    best = (rank, inp)
+        return best[1] if best else None
+
+    def label(self):
+        if self.path is None:
+            return None
+        lbl = read_sysfs(self.path.with_name(self.path.name.replace("_input", "_label")))
+        return f"{read_sysfs(self.path.parent / 'name')}:{self.path.name} ({lbl or 'no label'})"
+
+    def _watts(self):
+        v = read_sysfs(self.path)
+        try:
+            return int(v) / 1e6
+        except (TypeError, ValueError):
+            return None
+
+    def available(self):
+        return self.path is not None and self._watts() is not None
+
+    def name(self):
+        return f"hwmon power {self.label() or ''}".strip()
+
+    def _sample(self):
+        last = None
+        while not self._stop.is_set():
+            w = self._watts()
+            t = time.monotonic()
+            if w is not None:
+                with self._lock:
+                    if last is not None:
+                        self._joules += (w + last[1]) / 2 * (t - last[0])
+                    self._t = t
+                last = (t, w)
+            self._stop.wait(self.period)
+
+    def read(self, interval):
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._sample, daemon=True)
+            self._thread.start()
+        with self._lock:
+            joules, t = self._joules, self._t
+        result = {}
+        if t is None:
+            return result
+        if self.prev is not None and t > self.prev_time:
+            d_j = joules - self.prev
+            result["power_watts"] = round(d_j / (t - self.prev_time), 2)
+            result["energy_joules"] = round(d_j, 4)
+        self.prev = joules
+        self.prev_time = t
+        return result
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            self._thread = None
 
 
 # ---------------------------------------------------------------------------
@@ -852,6 +969,499 @@ def log_tail(path, n=20):
         return ""
 
 
+def start_scheduler(sched_bin, sched_args, expect_ops, log_fh, sched_ext_start, exit_req):
+    """Start `sched_bin sched_args...` (under sudo) and wait for the kernel
+    to report its ops attached.
+
+    Returns (proc, state, err). On success err is None and state is the
+    new sched_ext baseline (enable_seq bumped). Otherwise err says why and
+    proc, None if it could not even be started, has been stopped.
+    exit_req[0] != 0 (a caught signal) aborts the wait.
+    """
+    try:
+        proc = subprocess.Popen(
+            [*sudo_prefix(), sched_bin, *sched_args],
+            stdout=log_fh,
+            stderr=log_fh,
+            start_new_session=True,
+        )
+    except OSError as e:
+        return None, sched_ext_start, str(e)
+
+    # Wait for the kernel to report our ops attached. A live process
+    # proves nothing — BPF load/verify and attach happen after exec, and
+    # sudo failure, missing binary or attach failure exit only later.
+    deadline = time.monotonic() + SCHED_EXT_ATTACH_TIMEOUT
+    while True:
+        if exit_req[0]:
+            err = "interrupted"
+            break
+        rc = proc.poll()
+        if rc is not None:
+            err = f"exited with code {rc} before attach"
+            break
+        st = read_sched_ext_state()
+        err = sched_ext_mismatch(st, expect_scx=True, expect_ops=expect_ops)
+        # The kernel bumps enable_seq just after publishing 'enabled';
+        # wait for it too so it's a valid baseline for later checks.
+        if (err is None and st["enable_seq"] is not None
+                and st["enable_seq"] == sched_ext_start["enable_seq"]):
+            err = "enable_seq not bumped yet"
+        if err is None:
+            return proc, st, None
+        if time.monotonic() > deadline:
+            err = f"not attached after {SCHED_EXT_ATTACH_TIMEOUT:.0f}s: {err}"
+            break
+        time.sleep(SCHED_EXT_POLL)
+
+    if proc.poll() is None:
+        _kill_proc_tree(proc, timeout=10)
+    return proc, sched_ext_start, err
+
+
+# ---------------------------------------------------------------------------
+# Provenance: what ran, on which machine, configured how
+# ---------------------------------------------------------------------------
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CPU_SYSFS = Path("/sys/devices/system/cpu")
+
+
+def file_sha256(path):
+    """Hex sha256 of a file, None if unreadable."""
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def sched_identity(sched_bin, sched_args=()):
+    """Path, sha256, mtime and args of the scheduler binary a run starts.
+
+    For a '#!' wrapper (tune.py bakes its flags into one) the binary and
+    args of its last 'exec BIN ARGS...' line are recorded under 'exec'.
+    """
+    if not sched_bin:
+        return None
+    p = Path(sched_bin).resolve()
+    ident = {"path": str(p), "sha256": file_sha256(p), "args": list(sched_args)}
+    try:
+        ident["mtime"] = datetime.fromtimestamp(p.stat().st_mtime).isoformat(timespec="seconds")
+        with open(p, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return ident
+    if head.startswith(b"#!"):
+        execs = [ln for ln in head.decode(errors="replace").splitlines()
+                 if ln.startswith("exec ")]
+        try:
+            words = shlex.split(execs[-1])[1:] if execs else []
+        except ValueError:
+            words = []
+        if words:
+            ident["exec"] = {"path": words[0], "sha256": file_sha256(words[0]),
+                             "args": words[1:]}
+    return ident
+
+
+def parse_cpu_list(s):
+    """'0-3,8,10-11' -> [0, 1, 2, 3, 8, 10, 11]."""
+    cpus = []
+    for part in s.split(","):
+        part = part.strip()
+        if part:
+            lo, _, hi = part.partition("-")
+            cpus.extend(range(int(lo), int(hi or lo) + 1))
+    return cpus
+
+
+def format_cpu_list(cpus):
+    """[0, 1, 2, 3, 8] -> '0-3,8'."""
+    runs = []
+    for c in sorted(cpus):
+        if runs and c == runs[-1][1] + 1:
+            runs[-1][1] = c
+        else:
+            runs.append([c, c])
+    return ",".join(f"{a}-{b}" if a != b else str(a) for a, b in runs)
+
+
+def cpu_types():
+    """{cpu: core type} of the online CPUs, from the first source that tells
+    them apart: Intel hybrid PMUs (cpu_core / cpu_atom), cpu_capacity, the
+    devicetree compatible (Apple: without capacity-dmips-mhz cpu_capacity is
+    1024 everywhere, but E and P cores have their own compatible), the
+    arm64 MIDR. One type ('') on a homogeneous machine."""
+    cpus = parse_cpu_list(read_sysfs(CPU_SYSFS / "online") or "0")
+    pmu = {}
+    for name in ("cpu_core", "cpu_atom"):
+        for c in parse_cpu_list(read_sysfs(f"/sys/devices/{name}/cpus") or ""):
+            pmu[c] = name
+
+    def capacity(c):
+        v = read_sysfs(CPU_SYSFS / f"cpu{c}" / "cpu_capacity")
+        return v and f"capacity {v}"
+
+    def compatible(c):
+        v = read_sysfs(CPU_SYSFS / f"cpu{c}" / "of_node" / "compatible")
+        return v and v.split("\0")[0]
+
+    def midr(c):
+        v = read_sysfs(CPU_SYSFS / f"cpu{c}" / "regs" / "identification" / "midr_el1")
+        return v and f"midr {v}"
+
+    for src in (pmu.get, capacity, compatible, midr):
+        types = {c: src(c) for c in cpus}
+        if None not in types.values() and len(set(types.values())) > 1:
+            return types
+    return dict.fromkeys(cpus, "")
+
+
+def cpu_model():
+    """CPU model name (x86 /proc/cpuinfo), else the devicetree machine model."""
+    m = re.search(r"^model name\s*:\s*(.+)$", read_sysfs("/proc/cpuinfo") or "", re.M)
+    if m:
+        return m.group(1).strip()
+    dt = read_sysfs("/proc/device-tree/model")
+    return dt.rstrip("\0") if dt else None
+
+
+def cpufreq_policy(cpu):
+    d = CPU_SYSFS / f"cpu{cpu}" / "cpufreq"
+    if not d.is_dir():
+        return None
+    return {k: read_sysfs(d / k) for k in (
+        "scaling_driver", "scaling_governor", "energy_performance_preference",
+        "scaling_min_freq", "scaling_max_freq", "cpuinfo_max_freq")}
+
+
+def rapl_limits():
+    """Power limits of the top-level RAPL zones, None if none are readable."""
+    out = {}
+    for d in sorted(Path("/sys/class/powercap").glob("intel-rapl*:*")):
+        if d.name.count(":") != 1:
+            continue
+        cons = {}
+        for f in sorted(d.glob("constraint_*_name")):
+            i = f.name.split("_")[1]
+            uw = read_sysfs(d / f"constraint_{i}_power_limit_uw")
+            win = read_sysfs(d / f"constraint_{i}_time_window_us")
+            if uw and uw.isdigit():
+                cons[read_sysfs(f) or i] = {
+                    "power_limit_w": int(uw) / 1e6,
+                    "time_window_us": int(win) if win and win.isdigit() else None,
+                }
+        if cons:
+            out[f"{d.name} {read_sysfs(d / 'name')}"] = {
+                "enabled": read_sysfs(d / "enabled"), **cons}
+    return out or None
+
+
+def git_state(repo=REPO_ROOT):
+    """HEAD of the benchmark repo and whether tracked files differ from it."""
+    def git(*a):
+        try:
+            r = subprocess.run(["git", "-C", str(repo), *a], capture_output=True,
+                               text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return r.stdout.strip() if r.returncode == 0 else None
+
+    rev = git("rev-parse", "HEAD")
+    if rev is None:
+        return None
+    status = git("status", "--porcelain", "--untracked-files=no")
+    return {
+        "rev": rev,
+        "dirty": None if status is None else bool(status),
+        "dirty_paths": status.splitlines()[:50] if status else [],
+    }
+
+
+def system_provenance():
+    """Kernel, CPU, frequency/power configuration and repo state of this run."""
+    types = cpu_types()
+    by_type = {}
+    for c in sorted(types):
+        by_type.setdefault(types[c], []).append(c)
+    pstate = CPU_SYSFS / "intel_pstate"
+    dt = read_sysfs("/proc/device-tree/compatible")
+    return {
+        "kernel": os.uname().release,
+        "machine": os.uname().machine,
+        "cmdline": read_sysfs("/proc/cmdline"),
+        "cpu_model": cpu_model(),
+        "dt_compatible": dt.rstrip("\0").split("\0") if dt else None,
+        "nproc": len(os.sched_getaffinity(0)),
+        "cpus_online": read_sysfs(CPU_SYSFS / "online"),
+        "smt_active": read_sysfs(CPU_SYSFS / "smt" / "active"),
+        "smt_control": read_sysfs(CPU_SYSFS / "smt" / "control"),
+        "cpu_types": {t: format_cpu_list(cs) for t, cs in by_type.items()},
+        # cpu0 and the first CPU of every other core type (Intel E, Apple P, ...)
+        "cpufreq": {
+            f"cpu{cs[0]}": {
+                "type": t,
+                "cpu_capacity": read_sysfs(CPU_SYSFS / f"cpu{cs[0]}" / "cpu_capacity"),
+                "policy": cpufreq_policy(cs[0]),
+            }
+            for t, cs in by_type.items()
+        },
+        "cpufreq_boost": read_sysfs(CPU_SYSFS / "cpufreq" / "boost"),
+        "platform_profile": read_sysfs("/sys/firmware/acpi/platform_profile"),
+        "intel_pstate": ({k: read_sysfs(pstate / k) for k in ("status", "no_turbo")}
+                         if pstate.is_dir() else None),
+        "rapl_limits": rapl_limits(),
+        "git": git_state(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Foreign CPU: load from outside the harness (quiet gate, contamination)
+# ---------------------------------------------------------------------------
+
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+CLK_TCK = os.sysconf("SC_CLK_TCK")
+
+
+def proc_cgroup(pid="self"):
+    """cgroup v2 path of a process relative to CGROUP_ROOT ('' = the root
+    cgroup); None without cgroup v2 or once the process is gone."""
+    for line in (read_sysfs(f"/proc/{pid}/cgroup") or "").splitlines():
+        if line.startswith("0::"):
+            return line[3:].strip("/")
+    return None
+
+
+def cgroup_usage(cg):
+    """usage_usec of cgroup `cg` in seconds, None if it is gone."""
+    m = re.search(r"^usage_usec (\d+)", read_sysfs(CGROUP_ROOT / cg / "cpu.stat") or "", re.M)
+    return int(m.group(1)) / 1e6 if m else None
+
+
+def busy_cpu_seconds():
+    """CPU time all CPUs have spent busy since boot: user, nice, system,
+    irq, softirq and steal of /proc/stat's cpu line (guest time is part of
+    user/nice already; iowait is idle)."""
+    with open("/proc/stat") as f:
+        v = [int(x) for x in f.readline().split()[1:9]]
+    return (v[0] + v[1] + v[2] + v[5] + v[6] + v[7]) / CLK_TCK
+
+
+def leaf_cgroup_usage():
+    """{cgroup: usage s} of every leaf cgroup, to name the top consumers."""
+    out = {}
+    for d, subdirs, _ in os.walk(CGROUP_ROOT):
+        if not subdirs:
+            cg = os.path.relpath(d, CGROUP_ROOT)
+            u = cgroup_usage(cg)
+            if u is not None:
+                out[cg] = u
+    return out
+
+
+class ForeignCpu:
+    """CPU time spent outside the harness, in CPUs (cores' worth of busy time).
+
+    foreign = busy time of all CPUs (/proc/stat) - usage_usec of the
+    harness's own cgroups. Summing usage_usec over every other cgroup
+    instead would be exact per cgroup but blind to what no cgroup below
+    the root accounts for: kernel threads (kworkers, kswapd, writeback,
+    ksoftirqd) and hard/soft IRQ time, much of the background noise this
+    has to catch. The price: /proc/stat is tick-sampled while usage_usec is
+    exact, a small error while the harness itself is busy and none while it
+    idles (the quiet gate).
+
+    Own cgroups are this process's plus, via add_pid(), those of children
+    that left it (sudo's pam_systemd may put the scheduler and
+    sched_latency into a session scope of their own). Whatever else shares
+    the harness's cgroup (an editor in the same terminal scope) is
+    invisible: run the harness under `systemd-run --user --scope` to give
+    it one of its own. Workload cgroups (add_pid(workload=True), e.g. the
+    PostgreSQL server behind sysbench) are kept apart so the caller can
+    count them as workload only while they serve the benchmark.
+    """
+
+    def __init__(self):
+        own = proc_cgroup()
+        self.own = [own] if own else []
+        self.workload = []
+
+    def available(self):
+        return bool(self.own) and cgroup_usage(self.own[0]) is not None
+
+    def covers(self, cg):
+        return any(cg == o or cg.startswith(o + "/") for o in self.own + self.workload)
+
+    def add_pid(self, pid, workload=False):
+        cg = proc_cgroup(pid)
+        if cg and not self.covers(cg):
+            (self.workload if workload else self.own).append(cg)
+
+    def snapshot(self):
+        """(monotonic s, busy CPU s, {own cg: usage s}, {workload cg: usage s})."""
+        def usage(cgs):
+            return {cg: u for cg in cgs if (u := cgroup_usage(cg)) is not None}
+
+        return time.monotonic(), busy_cpu_seconds(), usage(self.own), usage(self.workload)
+
+    @staticmethod
+    def delta(a, b):
+        """(wall s, foreign CPU s excluding workload, workload CPU s) from
+        snapshot a to b. A cgroup missing from either counts as foreign."""
+        own = sum(u - a[2][cg] for cg, u in b[2].items() if cg in a[2])
+        wl = sum(u - a[3][cg] for cg, u in b[3].items() if cg in a[3])
+        return b[0] - a[0], b[1] - a[1] - own - wl, wl
+
+    @staticmethod
+    def cpus(a, b, count_workload=True):
+        wall, other, wl = ForeignCpu.delta(a, b)
+        return (other + (wl if count_workload else 0.0)) / wall if wall > 0 else None
+
+
+def top_foreign(meter, before, after, wall, n=5):
+    """[[cgroup, CPUs]] of the n busiest leaf cgroups outside the harness
+    between two leaf_cgroup_usage() snapshots."""
+    if wall <= 0:
+        return []
+    rows = [(cg, (u - before[cg]) / wall) for cg, u in after.items()
+            if cg in before and not meter.covers(cg)]
+    rows.sort(key=lambda r: r[1], reverse=True)
+    return [[cg, round(c, 3)] for cg, c in rows[:n] if c >= 0.005]
+
+
+def cgroup_strangers(cg):
+    """Comm names of the processes in cgroup `cg` that are neither ancestors
+    nor descendants of this one: their CPU passes as the harness's."""
+    def ppid(pid):
+        st = read_sysfs(f"/proc/{pid}/stat") or ""
+        try:
+            return int(st.rsplit(")", 1)[1].split()[1])
+        except (IndexError, ValueError):
+            return 0
+
+    me = os.getpid()
+    ancestors, p = set(), me
+    while p > 0 and p not in ancestors:
+        ancestors.add(p)
+        p = ppid(p)
+    out = []
+    for q in map(int, (read_sysfs(CGROUP_ROOT / cg / "cgroup.procs") or "").split()):
+        if q in ancestors:
+            continue
+        p, seen = ppid(q), set()
+        while p > 0 and p not in ancestors and p not in seen:
+            seen.add(p)
+            p = ppid(p)
+        if p != me:
+            out.append(read_sysfs(f"/proc/{q}/comm") or str(q))
+    return out
+
+
+_warned_shared = set()
+
+
+def warn_shared_cgroup(cg):
+    """Warn (once per cgroup) if cgroup `cg` holds processes besides ours;
+    return their count."""
+    strangers = cgroup_strangers(cg)
+    if strangers and cg not in _warned_shared:
+        _warned_shared.add(cg)
+        names = ", ".join(sorted(set(strangers))[:6])
+        print(f"WARNING: cgroup {cg} also holds {len(strangers)} unrelated processes "
+              f"({names}); their CPU passes as the harness's and the quiet gate / "
+              f"contamination_cpu can't see it. Start the harness under "
+              f"`systemd-run --user --scope ...` to give it a cgroup of its own.",
+              file=sys.stderr, flush=True)
+    return len(strangers)
+
+
+def postgres_pids():
+    """PIDs of local PostgreSQL server processes (sysbench's backend)."""
+    pids = []
+    for d in Path("/proc").iterdir():
+        if d.name.isdigit() and read_sysfs(d / "comm") in ("postgres", "postmaster"):
+            pids.append(int(d.name))
+    return pids
+
+
+def wait_quiet(max_cpu=0.2, window=30.0, timeout=0.0, step=1.0, report_every=5.0):
+    """Block until foreign CPU (see ForeignCpu) stayed below max_cpu CPUs in
+    every `step`-second sample for `window` s in a row, printing progress.
+
+    timeout > 0 gives up after that many seconds. Returns a summary for
+    meta.json; 'passed' is None when foreign CPU can't be measured here.
+    """
+    meter = ForeignCpu()
+    res = {"max_cpu": max_cpu, "window_s": window, "waited_s": 0.0, "passed": None}
+    if not meter.available():
+        print("quiet gate: not in a cgroup v2 cgroup of our own, can't tell foreign "
+              "CPU apart; not waiting", file=sys.stderr, flush=True)
+        return res
+    print(f"quiet gate: waiting for foreign CPU < {max_cpu} for {window:.0f}s "
+          f"(own cgroup {meter.own[0]})", flush=True)
+    res["shared_cgroup_procs"] = warn_shared_cgroup(meter.own[0])
+    t0 = last_report = quiet_since = time.monotonic()
+    prev = meter.snapshot()
+    leaves = leaf_cgroup_usage()
+    while True:
+        time.sleep(step)
+        cur = meter.snapshot()
+        cpu = ForeignCpu.cpus(prev, cur)
+        prev = cur
+        now = cur[0]
+        if cpu >= max_cpu:
+            quiet_since = now
+        res["waited_s"] = round(now - t0, 1)
+        res["last_cpu"] = round(cpu, 3)
+        if now - quiet_since >= window:
+            res["passed"] = True
+            print(f"quiet gate: passed after {now - t0:.0f}s", flush=True)
+            return res
+        if timeout > 0 and now - t0 >= timeout:
+            res["passed"] = False
+            print(f"WARNING: quiet gate timed out after {timeout:.0f}s "
+                  f"(foreign CPU {cpu:.2f}); measuring anyway", file=sys.stderr, flush=True)
+            return res
+        if now - last_report >= report_every:
+            new = leaf_cgroup_usage()
+            top = top_foreign(meter, leaves, new, now - last_report, n=1)
+            busiest = f"; busiest {top[0][0]} {top[0][1]:.2f}" if top else ""
+            print(f"quiet gate: foreign {cpu:.2f} CPUs, quiet for {now - quiet_since:.0f}"
+                  f"/{window:.0f}s, waited {now - t0:.0f}s{busiest}", flush=True)
+            leaves, last_report = new, now
+
+
+def add_quiet_gate_args(parser):
+    """The --quiet-* options, shared by collect.py, run_suite.py, tune.py and
+    overload.py."""
+    parser.add_argument(
+        "--quiet-gate", action="store_true",
+        help="Before each run, wait until CPU used outside the harness's own cgroup "
+             "(all busy CPU time minus the harness's) stayed below --quiet-cpu for "
+             "--quiet-window seconds",
+    )
+    parser.add_argument("--quiet-cpu", type=float, default=0.2, metavar="CPUS",
+                        help="Quiet-gate threshold in CPUs (default: 0.2)")
+    parser.add_argument("--quiet-window", type=float, default=30.0, metavar="S",
+                        help="Quiet-gate window in seconds (default: 30)")
+    parser.add_argument("--quiet-timeout", type=float, default=0.0, metavar="S",
+                        help="Stop waiting after S seconds and measure anyway, "
+                             "flagged in meta.json (default: 0, wait forever)")
+
+
+def quiet_gate_argv(args):
+    """args' --quiet-* options as collect.py / overload.py arguments."""
+    if not args.quiet_gate:
+        return []
+    return ["--quiet-gate", "--quiet-cpu", str(args.quiet_cpu),
+            "--quiet-window", str(args.quiet_window),
+            "--quiet-timeout", str(args.quiet_timeout)]
+
+
 # ---------------------------------------------------------------------------
 # Probe mode
 # ---------------------------------------------------------------------------
@@ -864,6 +1474,7 @@ def run_probe(args):
         ProcStatSource(),
         SchedstatSource(),
         RaplSource(),
+        HwmonPowerSource(args.power_hwmon),
         sched_lat,
         HackbenchSource(),
         SysbenchSource(),
@@ -896,6 +1507,9 @@ def run_probe(args):
 
     st = read_sched_ext_state()
     print(f"  {'sched_ext':30s} state={st['state']} ops={st['ops'] or '-'}")
+    meter = ForeignCpu()
+    print(f"  {'foreign CPU (own cgroup)':30s} "
+          f"{meter.own[0] if meter.available() else 'NOT AVAILABLE'}")
 
 
 # ---------------------------------------------------------------------------
@@ -923,10 +1537,16 @@ def collect(args):
     schbench_dur = max(1, getattr(args, "schbench_duration", 30))
     schbench_bin = getattr(args, "schbench_bin", None) or SCHBENCH_BIN_DEFAULT
 
-    # Initialize sources
+    # Initialize sources. Power: RAPL, else a hwmon sensor (Apple Silicon).
     proc_stat = ProcStatSource()
     schedstat = SchedstatSource()
     rapl = RaplSource()
+    hwmon = None
+    if not rapl.available():
+        hwmon = HwmonPowerSource(getattr(args, "power_hwmon", None))
+        if not hwmon.available():
+            hwmon = None
+    power = hwmon or rapl
     sched_lat = SchedLatencySource(args.sched_latency_bin, log_dir=output_dir)
     hackbench = HackbenchSource(args=hb_args)
     sysbench = SysbenchSource(
@@ -953,7 +1573,19 @@ def collect(args):
     # phase (check_sched_ext below). expect_ops=None accepts any ops name.
     expect_scx = bool(args.sched_bin)
     expect_ops = getattr(args, "sched_ops", None)
+    sched_args = shlex.split(getattr(args, "sched_args", None) or "")
     sched_log_path = output_dir / "scheduler.log"
+
+    # Quiet gate: wait for the rest of the machine to go idle before the
+    # scheduler is attached and measuring starts.
+    quiet_gate = None
+    if getattr(args, "quiet_gate", False):
+        try:
+            quiet_gate = wait_quiet(args.quiet_cpu, args.quiet_window, args.quiet_timeout)
+        except KeyboardInterrupt:
+            print("Interrupted during the quiet gate", file=sys.stderr)
+            return 130
+    provenance = system_provenance()
 
     # Nothing may be attached yet: a default run would measure a leftover
     # scheduler, and an scx run would fail to attach — or, if the leftover
@@ -989,6 +1621,32 @@ def collect(args):
     csvfile = None
     meta = None
 
+    # CPU used outside the harness during the run (ForeignCpu): whole run,
+    # per phase ([foreign CPU s, wall s]), and the busiest other cgroups.
+    # The PostgreSQL server counts as workload while sysbench runs and as
+    # foreign otherwise.
+    meter = ForeignCpu()
+    contam = {"start": None, "leaves": None, "strangers": None, "phases": {},
+              "sysbench_db_s": 0.0}
+    if meter.available() and sysbench.available():
+        for pid in postgres_pids():
+            meter.add_pid(pid, workload=True)
+
+    def record_contamination():
+        """Fill meta's contamination_* fields; call before teardown."""
+        if contam["start"] is None:
+            return
+        wall, other, db = ForeignCpu.delta(contam["start"], meter.snapshot())
+        if wall <= 0:
+            return
+        meta["contamination_cpu"] = round((other + db - contam["sysbench_db_s"]) / wall, 3)
+        meta["contamination_by_phase"] = {
+            ph: round(cpu_s / w, 3) for ph, (cpu_s, w) in contam["phases"].items() if w > 0}
+        meta["contamination_top"] = top_foreign(meter, contam["leaves"],
+                                                leaf_cgroup_usage(), wall)
+        meta["contamination_cgroups"] = {"own": meter.own, "workload": meter.workload,
+                                         "shared_cgroup_procs": contam["strangers"]}
+
     # Phase helpers; writer, csvfile and start_time are set in the try below
     # before their first call.
     def sample_row(phase, iter_idx):
@@ -1002,7 +1660,7 @@ def collect(args):
         }
         row.update(proc_stat.read(interval))
         row.update(schedstat.read(interval))
-        row.update(rapl.read(interval))
+        row.update(power.read(interval))
         row.update(sched_lat.read(interval))
         return row
 
@@ -1010,7 +1668,7 @@ def collect(args):
         """Discard pending deltas so the next phase starts clean."""
         proc_stat.read(interval)
         schedstat.read(interval)
-        rapl.read(interval)
+        power.read(interval)
         sched_lat.read(interval)
 
     def run_proc_phase(phase_name, iter_idx, proc, parser, max_wait):
@@ -1030,6 +1688,7 @@ def collect(args):
         """
         workload[0] = proc
         stdout_chunks = []
+        c0 = meter.snapshot() if contam["start"] is not None else None
 
         def _drain():
             if proc.stdout is None:
@@ -1065,6 +1724,16 @@ def collect(args):
             except subprocess.TimeoutExpired:
                 _kill_proc_tree(proc, timeout=5)
         workload[0] = None
+
+        if c0 is not None:
+            wall, other, db = ForeignCpu.delta(c0, meter.snapshot())
+            if phase_name == "sysbench":
+                contam["sysbench_db_s"] += db
+            else:
+                other += db
+            acc = contam["phases"].setdefault(phase_name, [0.0, 0.0])
+            acc[0] += other
+            acc[1] += wall
 
         drainer.join(timeout=5)
         if proc.stdout is not None:
@@ -1127,49 +1796,17 @@ def collect(args):
     try:
         # Manage sched_ext scheduler subprocess (needs root).
         if args.sched_bin:
-            print(f"Starting scheduler: {args.sched_bin}")
+            print(f"Starting scheduler: {shlex.join([args.sched_bin, *sched_args])}")
             sched_log_fh = open(sched_log_path, "w")
-            try:
-                sched_proc = subprocess.Popen(
-                    [*sudo_prefix(), args.sched_bin],
-                    stdout=sched_log_fh,
-                    stderr=sched_log_fh,
-                    start_new_session=True,
-                )
-            except OSError as e:
-                print(f"Failed to start scheduler: {e}", file=sys.stderr)
+            sched_proc, st, err = start_scheduler(args.sched_bin, sched_args, expect_ops,
+                                                  sched_log_fh, sched_ext_start, exit_req)
+            if sched_proc is None:
+                print(f"Failed to start scheduler: {err}", file=sys.stderr)
                 return 1
-
-            # Wait for the kernel to report our ops attached. A live process
-            # proves nothing — BPF load/verify and attach happen after exec, and
-            # sudo failure, missing binary or attach failure exit only later.
-            deadline = time.monotonic() + SCHED_EXT_ATTACH_TIMEOUT
-            while True:
-                if exit_req[0]:
-                    err = "interrupted"
-                    break
-                rc = sched_proc.poll()
-                if rc is not None:
-                    err = f"exited with code {rc} before attach"
-                    break
-                st = read_sched_ext_state()
-                err = sched_ext_mismatch(st, expect_scx=True, expect_ops=expect_ops)
-                # The kernel bumps enable_seq just after publishing 'enabled';
-                # wait for it too so it's a valid baseline for later checks.
-                if (err is None and st["enable_seq"] is not None
-                        and st["enable_seq"] == sched_ext_start["enable_seq"]):
-                    err = "enable_seq not bumped yet"
-                if err is None:
-                    sched_ext_start = st
-                    break
-                if time.monotonic() > deadline:
-                    err = f"not attached after {SCHED_EXT_ATTACH_TIMEOUT:.0f}s: {err}"
-                    break
-                time.sleep(SCHED_EXT_POLL)
-
-            if err is not None:
-                if sched_proc.poll() is None:
-                    _kill_proc_tree(sched_proc, timeout=10)
+            if err is None:
+                sched_ext_start = st
+                meter.add_pid(sched_proc.pid)
+            else:
                 sched_log_fh.close()
                 if exit_req[0]:
                     print(f"Interrupted while {args.sched_bin} was attaching; stopped it",
@@ -1182,11 +1819,17 @@ def collect(args):
 
         # Start BPF latency tool
         sched_lat.start(interval)
+        if sched_lat.proc is not None:
+            meter.add_pid(sched_lat.proc.pid)
 
         # Priming read (for delta-based sources)
         proc_stat.read(interval)
         schedstat.read(interval)
-        rapl.read(interval)
+        power.read(interval)
+        if meter.available():
+            contam["start"] = meter.snapshot()
+            contam["leaves"] = leaf_cgroup_usage()
+            contam["strangers"] = warn_shared_cgroup(meter.own[0])
 
         # Write metadata (oneshot results filled in after phases run)
         meta = {
@@ -1203,6 +1846,14 @@ def collect(args):
             "warmup": warmup,
             "hostname": os.uname().nodename,
             "cpu_count": os.cpu_count(),
+            # Scheduler binary actually started (sha256, args), machine and
+            # repo state; see sched_identity() and system_provenance().
+            "sched": sched_identity(args.sched_bin, sched_args),
+            "provenance": provenance,
+            # Quiet gate result (None: not requested) and foreign CPU during
+            # the run in CPUs, filled in at the end (None: not measurable).
+            "quiet_gate": quiet_gate,
+            "contamination_cpu": None,
             # sched_ext identity: state/ops seen at start (ops None = default
             # scheduler). sched_ext_ok: True once the final check passed, False
             # (+ sched_ext_error / sched_ext_failed_at) if a check failed —
@@ -1219,6 +1870,7 @@ def collect(args):
                 "/proc/stat": proc_stat.available(),
                 "/proc/schedstat": schedstat.available(),
                 "RAPL": rapl.available(),
+                "hwmon_power": hwmon.label() if hwmon else None,
                 "sched_latency": sched_lat.available(),
                 "hackbench": hackbench.available(),
                 "sysbench": sysbench.available(),
@@ -1349,11 +2001,19 @@ def collect(args):
               f"Stopping run; rows from that phase on are not from '{scheduler}'.",
               file=sys.stderr, flush=True)
     finally:
-        # Load first, then measurement, then the scheduler. workload is only
-        # still set if an exception left run_proc_phase early.
+        # Foreign CPU first, while every own cgroup still exists. Then load,
+        # measurement, the scheduler. workload is only still set if an
+        # exception left run_proc_phase early.
+        if meta is not None:
+            try:
+                record_contamination()
+            except Exception as e:  # never let bookkeeping block the teardown
+                print(f"WARNING: contamination not recorded: {e!r}", file=sys.stderr)
         if workload[0] is not None:
             _kill_proc_tree(workload[0], timeout=5)
         sched_lat.stop()
+        if hwmon is not None:
+            hwmon.stop()
 
         if sched_proc is not None and sched_proc.poll() is None:
             print("Stopping scheduler...")
@@ -1411,6 +2071,18 @@ def main():
              "still require state 'enabled'",
     )
     parser.add_argument(
+        "--sched-args", default=None, metavar="'FLAGS...'",
+        help="Flags for --sched-bin as one shell-quoted string; write it as "
+             "--sched-args='-v --slice-us 20000' so a leading '-' isn't taken "
+             "for an option of ours",
+    )
+    add_quiet_gate_args(parser)
+    parser.add_argument(
+        "--power-hwmon", default=None, metavar="PATH",
+        help="hwmon power*_input sensor (microwatts) to use when RAPL is missing "
+             "(default: a 'Total System Power' sensor, e.g. Asahi's macsmc_hwmon)",
+    )
+    parser.add_argument(
         "--interval", type=int, default=1, help="Sampling interval in seconds (default: 1)"
     )
     parser.add_argument(
@@ -1463,6 +2135,8 @@ def main():
 
     if args.sched_ops and not args.sched_bin:
         parser.error("--sched-ops requires --sched-bin")
+    if args.sched_args and not args.sched_bin:
+        parser.error("--sched-args requires --sched-bin")
 
     if args.probe:
         run_probe(args)
