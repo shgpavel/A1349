@@ -109,6 +109,37 @@ def i7_1260p():
     return f
 
 
+def i7_1260p_nocppc():
+    # Like i7_1260p when acpi_cppc/highest_perf fails on P-cores (e.g. -EFAULT
+    # on 7.4-rc2) and /dev/cpu/N/msr is absent: falls back to cpuinfo_max_freq.
+    f = Fixture(r(0, 15), smt=1)
+    for c in r(0, 7):
+        sib = [c & ~1, c | 1]
+        f.cpu(c, cap=1024, khz=4700000,
+              caches=[(2, 2, 1280, sib), (3, 3, 18432, r(0, 15))])
+    for c in r(8, 15):
+        lo = 8 if c < 12 else 12
+        f.cpu(c, cap=1024, perf=34, khz=3400000,
+              caches=[(2, 2, 2048, r(lo, lo + 3)), (3, 3, 18432, r(0, 15))])
+    f.hybrid(atom=r(8, 15), core=r(0, 7))
+    return f
+
+
+def i7_1260p_atom_only():
+    # Intel hybrid with uniform cpu_capacity, no acpi_cppc, no cpufreq.
+    f = Fixture(r(0, 15), smt=1)
+    for c in r(0, 7):
+        sib = [c & ~1, c | 1]
+        f.cpu(c, cap=1024,
+              caches=[(2, 2, 1280, sib), (3, 3, 18432, r(0, 15))])
+    for c in r(8, 15):
+        lo = 8 if c < 12 else 12
+        f.cpu(c, cap=1024,
+              caches=[(2, 2, 2048, r(lo, lo + 3)), (3, 3, 18432, r(0, 15))])
+    f.hybrid(atom=r(8, 15), core=r(0, 7))
+    return f
+
+
 def amd_prefcore():
     # 8 cores x 2 threads, preferred-core rankings in highest_perf and a
     # matching per-core cpuinfo_max_freq; no cpu_atom, so not P/E.
@@ -212,6 +243,8 @@ def mtl_3tier():
 FIXTURES = {
     "k265": k265,
     "i7_1260p": i7_1260p,
+    "i7_1260p_nocppc": i7_1260p_nocppc,
+    "i7_1260p_atom_only": i7_1260p_atom_only,
     "amd_prefcore": amd_prefcore,
     "vm_uniform": vm_uniform,
     "m1_t8103": m1_t8103,

@@ -355,26 +355,21 @@ topo_llc(const char *root, struct a1349_topo *t)
 }
 
 static bool
-topo_cppc(const char *root, struct a1349_topo *t)
+topo_scale_perf(struct a1349_topo *t, const unsigned int *perf)
 {
-	unsigned int perf[A1349_TOPO_MAX_CPUS];
 	unsigned int hi = 0, lo = 0;
 
-	if (!topo_exists(root, "/sys/devices/cpu_atom/cpus"))
-		return false;
 	for (int cpu = 0; cpu < t->nr_cpus; cpu++) {
 		if (!t->online[cpu])
 			continue;
-		if (!topo_read_u32(root, &perf[cpu],
-				   TOPO_CPU "/cpu%d/acpi_cppc/highest_perf", cpu) ||
-		    !perf[cpu])
+		if (!perf[cpu])
 			return false;
 		if (perf[cpu] > hi)
 			hi = perf[cpu];
 		if (!lo || perf[cpu] < lo)
 			lo = perf[cpu];
 	}
-	if (hi == lo)
+	if (!hi || hi == lo)
 		return false;
 	for (int cpu = 0; cpu < t->nr_cpus; cpu++) {
 		if (!t->online[cpu])
@@ -385,6 +380,131 @@ topo_cppc(const char *root, struct a1349_topo *t)
 			t->cap[cpu] = 1;
 	}
 	return true;
+}
+
+static bool
+topo_cppc(const char *root, struct a1349_topo *t)
+{
+	unsigned int perf[A1349_TOPO_MAX_CPUS] = {0};
+
+	for (int cpu = 0; cpu < t->nr_cpus; cpu++) {
+		if (!t->online[cpu])
+			continue;
+		if (!topo_read_u32(root, &perf[cpu],
+				   TOPO_CPU "/cpu%d/acpi_cppc/highest_perf", cpu) ||
+		    !perf[cpu])
+			return false;
+	}
+	return topo_scale_perf(t, perf);
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+#define TOPO_MSR_PM_ENABLE        0x770
+#define TOPO_MSR_HWP_CAPABILITIES 0x771
+
+static bool
+topo_hwp_msr(const char *root, struct a1349_topo *t)
+{
+	unsigned int perf[A1349_TOPO_MAX_CPUS] = {0};
+	char path[TOPO_PATH_MAX];
+
+	for (int cpu = 0; cpu < t->nr_cpus; cpu++) {
+		uint64_t pm = 0, cap = 0;
+		int n, fd;
+
+		if (!t->online[cpu])
+			continue;
+		n = snprintf(path, sizeof(path), "%s/dev/cpu/%d/msr", root, cpu);
+		if (n < 0 || (size_t)n >= sizeof(path))
+			return false;
+		fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			return false;
+		if (pread(fd, &pm, sizeof(pm), TOPO_MSR_PM_ENABLE) != sizeof(pm) ||
+		    !(pm & 1ULL) ||
+		    pread(fd, &cap, sizeof(cap), TOPO_MSR_HWP_CAPABILITIES) != sizeof(cap)) {
+			close(fd);
+			return false;
+		}
+		close(fd);
+		perf[cpu] = (unsigned int)(cap & 0xffULL);
+		if (!perf[cpu])
+			return false;
+	}
+	return topo_scale_perf(t, perf);
+}
+#endif
+
+static bool
+topo_hybrid_cpufreq(const char *root, struct a1349_topo *t)
+{
+	unsigned int perf[A1349_TOPO_MAX_CPUS] = {0};
+
+	for (int cpu = 0; cpu < t->nr_cpus; cpu++) {
+		if (!t->online[cpu])
+			continue;
+		if (!topo_read_u32(root, &perf[cpu],
+				   TOPO_CPU "/cpu%d/cpufreq/cpuinfo_max_freq", cpu) ||
+		    !perf[cpu])
+			return false;
+	}
+	return topo_scale_perf(t, perf);
+}
+
+static bool
+topo_hybrid_atom(const char *root, struct a1349_topo *t)
+{
+	unsigned char atom[A1349_TOPO_MAX_CPUS];
+	bool any_atom = false, any_core = false;
+
+	if (topo_read_list(root, atom, "/sys/devices/cpu_atom/cpus") <= 0)
+		return false;
+	for (int cpu = 0; cpu < t->nr_cpus; cpu++) {
+		if (!t->online[cpu])
+			continue;
+		if (atom[cpu])
+			any_atom = true;
+		else
+			any_core = true;
+	}
+	if (!any_atom || !any_core)
+		return false;
+	for (int cpu = 0; cpu < t->nr_cpus; cpu++)
+		if (t->online[cpu])
+			t->cap[cpu] = atom[cpu] ? topo_guess[1] : TOPO_SCALE;
+	return true;
+}
+
+static bool
+topo_intel_hybrid(const char *root, struct a1349_topo *t)
+{
+	if (!topo_exists(root, "/sys/devices/cpu_atom/cpus"))
+		return false;
+	if (topo_cppc(root, t)) {
+		snprintf(t->source, sizeof(t->source), "acpi_cppc");
+		return true;
+	}
+#if defined(__x86_64__) || defined(__i386__)
+	if (topo_hwp_msr(root, t)) {
+		snprintf(t->source, sizeof(t->source), "hwp_msr");
+		return true;
+	}
+#endif
+	if (topo_hybrid_cpufreq(root, t)) {
+		snprintf(t->source, sizeof(t->source), "cpufreq");
+		snprintf(t->note, sizeof(t->note),
+			 "acpi_cppc unavailable; sigma from cpuinfo_max_freq "
+			 "only (IPC ignored, likely understated); set --cpu-cap");
+		return true;
+	}
+	if (topo_hybrid_atom(root, t)) {
+		snprintf(t->source, sizeof(t->source), "cpu_atom");
+		snprintf(t->note, sizeof(t->note),
+			 "WARNING: acpi_cppc and cpufreq unavailable; capacities "
+			 "GUESSED from cpu_atom; set --cpu-cap");
+		return true;
+	}
+	return false;
 }
 
 static const struct topo_core *
@@ -576,10 +696,8 @@ topo_caps(const char *root, struct a1349_topo *t)
 		snprintf(t->source, sizeof(t->source), "cpu_capacity");
 		return;
 	}
-	if (topo_cppc(root, t)) {
-		snprintf(t->source, sizeof(t->source), "acpi_cppc");
+	if (topo_intel_hybrid(root, t))
 		return;
-	}
 	if (topo_dt(root, t))
 		return;
 	for (int cpu = 0; cpu < t->nr_cpus; cpu++)
