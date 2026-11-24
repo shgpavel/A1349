@@ -149,6 +149,13 @@ const volatile bool neutral_prior = NEUTRAL_PRIOR_DEF;
 const volatile u32  cpuperf_mode  = CPUPERF_MAX;
 const volatile bool sync_local    = SYNC_LOCAL_DEF;
 const volatile u64  sync_wait_ns  = SYNC_WAIT_US_DEF * 1000ULL;
+const volatile bool wake_preempt  = WAKE_PREEMPT_DEF;
+const volatile bool starved_bypass = STARVED_BYPASS_DEF;
+const volatile u32  hog_slices    = HOG_SLICES_DEF;
+const volatile u64  hog_min_run_ns = HOG_MIN_RUN_US_DEF * 1000ULL;
+
+#define HOG_LEN_NS          ((u64)hog_slices * QUANTUM)
+#define STARVED_BYPASS_SCAN 16u
 
 /* Maximum auction retries per dispatch tick (top, runner, …). */
 #define DISPATCH_AUCTION_TRIES 3
@@ -246,6 +253,20 @@ struct {
 	__type(key, u32);
 	__type(value, struct cpu_ctx);
 } cpu_ctxs SEC(".maps");
+
+/*
+ * Per-CPU: bpf_ktime at which the task running there is a preemptible hog
+ * (burst/EWMA past hog_len_threshold() and run time past hog_min_run_ns).
+ * 0 = idle, never becomes a hog, aged STARVED slice, or already claimed.
+ * Written by the owning CPU in ops.running / ops.stopping; claimed remotely
+ * (CAS to 0) by wake_preempt.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, MAX_CPUS);
+	__uint(key_size, sizeof(u32));
+	__uint(value_size, sizeof(u64));
+} cpu_hog_at SEC(".maps");
 
 /*
  * Per-task auction state.
@@ -495,6 +516,140 @@ phi_on(const struct auction_ctx *gdata, u32 weight, u64 len_ns, u32 tier,
 		*m_out = (u32)m;
 	}
 	return ((s64)v << PHI_VALUE_SHIFT) - (s64)(cost * l_q);
+}
+
+/*
+ * Shortest length (ns) at which φ_κ of a @weight task on @tier turns
+ * negative, ~0ULL if it never does (len is capped at LEN_CAP_NS).
+ */
+static __always_inline u64
+neg_len_threshold(const struct auction_ctx *gdata, u32 weight, u32 tier)
+{
+	u32 t = tier < MAX_TIERS ? tier : MAX_TIERS - 1;
+	u64 cap0 = gdata->tier_cap[0] ?: CAPACITY_SCALE;
+	u64 capt = gdata->tier_cap[t] ?: cap0;
+	u64 cost = gdata->tier_cost[t] ?: C_P_DEF * capt / cap0;
+	u64 v = (u64)weight * capt / cap0;
+	u64 lq_min = cost ? (v << PHI_VALUE_SHIFT) / cost + 1
+			  : MAX_CONTRACT_LENGTH + 1;
+
+	if (lq_min > MAX_CONTRACT_LENGTH)
+		return ~0ULL;
+	return lq_min * QUANTUM - QUANTUM / 2;
+}
+
+/*
+ * Length threshold (ns) at which a @weight task on @tier is classified as a
+ * sustained hog: both multi-slice (≥ HOG_LEN_NS) and φ_κ < 0, so high-weight
+ * tasks whose φ is still positive are never preempted as hogs.
+ */
+static __always_inline u64
+hog_len_threshold(const struct auction_ctx *gdata, u32 weight, u32 tier)
+{
+	u64 neg = neg_len_threshold(gdata, weight, tier);
+	u64 hog = HOG_LEN_NS;
+
+	if (neg == ~0ULL)
+		return ~0ULL;
+	return neg > hog ? neg : hog;
+}
+
+static __always_inline u64
+hog_at_ns(const struct auction_ctx *gdata, const struct auction_task_ctx *tctx,
+	  u32 weight, u32 tier, u64 now)
+{
+	u64 thr, min_at, at;
+
+	if (tctx->aged)
+		return 0;
+	thr = hog_len_threshold(gdata, weight, tier);
+	if (thr == ~0ULL)
+		return 0;
+	min_at = now + hog_min_run_ns;
+	if (tctx->len_est_ns >= thr || tctx->burst_ns >= thr)
+		return min_at;
+	at = now + (thr - tctx->burst_ns);
+	return at < min_at ? min_at : at;
+}
+
+static __always_inline void
+set_cpu_hog_at(u64 val)
+{
+	u32 key = bpf_get_smp_processor_id();
+	u64 *slot = bpf_map_lookup_elem(&cpu_hog_at, &key);
+
+	if (slot)
+		*slot = val;
+}
+
+static __always_inline u64
+live_len(struct task_struct *prev, const struct auction_task_ctx *tp)
+{
+	u64 exec  = prev->se.sum_exec_runtime;
+	u64 burst = tp->burst_ns;
+
+	if (tp->on_cpu && exec > tp->exec_at_run)
+		burst += exec - tp->exec_at_run;
+	return len_with_burst(tp, burst);
+}
+
+/*
+ * wake_preempt: find an allowed CPU whose current task has been a preemptible
+ * hog the longest, preferring @want_tier, and claim it so concurrent wake-ups
+ * pick different victims.  Returns -1 if none.
+ */
+static __always_inline s32
+claim_hog_cpu(struct task_struct *p, const struct auction_ctx *gdata,
+	      u32 want_tier, u64 now)
+{
+	u64 best_at = ~0ULL, other_at = ~0ULL;
+	s32 best = -1, other = -1;
+	u32 n = gdata->nr_ranked;
+	u64 *slot;
+	u32 i, key;
+
+	if (n > MAX_CPUS)
+		n = MAX_CPUS;
+	bpf_for(i, 0, n) {
+		u32 *cp;
+		u64 at;
+		u32 c;
+
+		key = i;
+		cp = bpf_map_lookup_elem(&cpu_rank, &key);
+		if (!cp)
+			break;
+		c = *cp;
+		slot = bpf_map_lookup_elem(&cpu_hog_at, &c);
+		if (!slot)
+			continue;
+		at = READ_ONCE(*slot);
+		if (!at || at > now)
+			continue;
+		if (!bpf_cpumask_test_cpu(c, p->cpus_ptr))
+			continue;
+		if (cpu_tier(c) == want_tier) {
+			if (at < best_at) {
+				best_at = at;
+				best = (s32)c;
+			}
+		} else if (at < other_at) {
+			other_at = at;
+			other = (s32)c;
+		}
+	}
+	if (best < 0) {
+		best = other;
+		best_at = other_at;
+	}
+	if (best < 0)
+		return -1;
+
+	key = (u32)best;
+	slot = bpf_map_lookup_elem(&cpu_hog_at, &key);
+	if (!slot || __sync_val_compare_and_swap(slot, best_at, 0) != best_at)
+		return -1;
+	return best;
 }
 
 static __always_inline u64
@@ -945,6 +1100,34 @@ BPF_STRUCT_OPS(auction_enqueue, struct task_struct *p, u64 enq_flags)
 	tier = best;
 
 	/*
+	 * Latency guard (wake_preempt): an established φ > 0 SCHED_NORMAL
+	 * wake-up (tctx->ran ensures newly forked neutral-prior hogs do not
+	 * preempt) takes over a CPU running a sustained hog past
+	 * hog_min_run_ns.  Against a hog its VCG payment is ≤ 0, so this runs
+	 * before the budget floor.
+	 */
+	if (wake_preempt && (enq_flags & SCX_ENQ_WAKEUP) && tctx->ran &&
+	    !p->policy && best_phi > 0) {
+		s32 victim = claim_hog_cpu(p, gdata, best, now);
+
+		if (victim >= 0) {
+			u32 v_tier = cpu_tier_clamped((u32)victim, nt);
+			u32 v_m;
+
+			tctx->phi_enq = phi_on(gdata, weight, len_ns, v_tier,
+					       &v_m);
+			tctx->m_enq   = v_m;
+			tctx->wake_prev_cpu = -1;
+			stat_inc(STAT_PREEMPT);
+			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | (u64)victim,
+					   v_tier ? AUCTION_SLICE_E
+						  : AUCTION_SLICE_P,
+					   enq_flags | SCX_ENQ_PREEMPT);
+			return;
+		}
+	}
+
+	/*
 	 * Budget admissibility (theory Proposition 1), cheap conservative
 	 * form: a task whose bucket is below starve_floor_pct of B_i^max goes
 	 * straight to STARVED instead of wasting a dispatch tick on an auction
@@ -1301,17 +1484,17 @@ starved_take(s32 cpu, bool positive)
 {
 	struct bpf_iter_scx_dsq it;
 	struct task_struct *p, *pick = NULL;
-	u32 scan = positive ? SCAN_MAX / 2 : tie_k + 1;
+	u32 scan = positive ? STARVED_BYPASS_SCAN : tie_k + 1;
 	bool moved = false;
 	u32 i;
 
 	if (!positive && !tie_k)
 		return scx_bpf_dsq_move_to_local(AUCTION_DSQ_STARVED, 0);
-	if (scan > SCAN_MAX)
-		scan = SCAN_MAX;
+	if (scan > STARVED_BYPASS_SCAN)
+		scan = STARVED_BYPASS_SCAN;
 	if (bpf_iter_scx_dsq_new(&it, AUCTION_DSQ_STARVED, 0))
 		goto out;
-	bpf_for(i, 0, SCAN_MAX) {
+	bpf_for(i, 0, STARVED_BYPASS_SCAN) {
 		if (i >= scan)
 			break;
 		p = bpf_iter_scx_dsq_next(&it);
@@ -1423,6 +1606,78 @@ positive_elsewhere(s32 cpu, u32 t, u32 nt)
 			return true;
 	}
 	return starved_take(cpu, true);
+}
+
+/*
+ * Latency guard (starved_bypass): when the best queued work this CPU would
+ * otherwise run is a sustained hog (len ≥ HOG_LEN_NS and φ ≤ 0) and @prev is
+ * not a non-hog incumbent, serve the oldest runnable non-hog STARVED task.
+ * Covers non-hog tasks with φ ≤ 0 (e.g. ~10-20 ms UI frames) that fd_dispatch
+ * skips, while leaving single-slice bursts (< HOG_LEN_NS) untouched.
+ */
+static __always_inline bool
+serve_starved_over_hogs(s32 cpu, struct task_struct *prev, u64 self_dsq,
+			u32 tier, u32 nt, const struct auction_ctx *gdata)
+{
+	struct task_struct *head, *p;
+	struct auction_task_ctx *th;
+	bool served = false;
+	u32 d, n = 0;
+
+	if (!starved_bypass || !scx_bpf_dsq_nr_queued(AUCTION_DSQ_STARVED))
+		return false;
+
+	head = __COMPAT_scx_bpf_dsq_peek(self_dsq);
+	if (!head) {
+		bpf_for(d, 1, nt) {
+			s32 x = steal_tier(tier, d, nt, true);
+
+			if (x >= 0)
+				head = __COMPAT_scx_bpf_dsq_peek(tier_dsq(x));
+			if (head)
+				break;
+			x = steal_tier(tier, d, nt, false);
+			if (x >= 0)
+				head = __COMPAT_scx_bpf_dsq_peek(tier_dsq(x));
+			if (head)
+				break;
+		}
+	}
+	if (!head || key_positive(head->scx.dsq_vtime))
+		return false;
+
+	th = get_task_ctx(head);
+	if (!th || task_len_ns(th) < HOG_LEN_NS)
+		return false;
+
+	if (prev && (prev->scx.flags & SCX_TASK_QUEUED)) {
+		struct auction_task_ctx *tp = get_task_ctx(prev);
+
+		if (tp && !tp->yielded) {
+			u64 llen = live_len(prev, tp);
+
+			if (llen < HOG_LEN_NS ||
+			    phi_on(gdata, prev->scx.weight ?: 1, llen, tier,
+				   NULL) > 0)
+				return false;
+		}
+	}
+
+	bpf_for_each(scx_dsq, p, AUCTION_DSQ_STARVED, 0) {
+		struct auction_task_ctx *t;
+
+		if (++n > STARVED_BYPASS_SCAN)
+			break;
+		if (!bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
+			continue;
+		t = get_task_ctx(p);
+		if (!t || task_len_ns(t) >= HOG_LEN_NS)
+			continue;
+		served = scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p,
+					  SCX_DSQ_LOCAL, 0);
+		break;
+	}
+	return served;
 }
 
 /*
@@ -1547,6 +1802,12 @@ BPF_STRUCT_OPS(auction_dispatch, s32 cpu, struct task_struct *prev)
 	if (fd_dispatch && !head_positive_for(self_dsq, cpu) &&
 	    positive_elsewhere(cpu, tier, nt)) {
 		stat_inc(STAT_FD_SERVE);
+		return;
+	}
+
+	/* Phase 0a — non-hog STARVED tasks never wait behind sustained hogs. */
+	if (serve_starved_over_hogs(cpu, prev, self_dsq, tier, nt, gdata)) {
+		stat_inc(STAT_STARVED_HOG);
 		return;
 	}
 
@@ -1747,8 +2008,10 @@ BPF_STRUCT_OPS(auction_running, struct task_struct *p)
 			cc->run_at = now;
 	}
 
-	if (!tctx)
+	if (!tctx) {
+		set_cpu_hog_at(0);
 		return;
+	}
 
 	/* Wake-ups placed by select_cpu skip ops.enqueue; credit them here. */
 	budget_replenish(tctx, now);
@@ -1759,6 +2022,9 @@ BPF_STRUCT_OPS(auction_running, struct task_struct *p)
 					     nr_tiers_of(gdata));
 	tctx->on_cpu      = 1;
 	tctx->yielded     = 0;
+
+	set_cpu_hog_at(gdata ? hog_at_ns(gdata, tctx, p->scx.weight ?: 1,
+					 tctx->ran_tier, now) : 0);
 }
 
 void
@@ -1767,6 +2033,8 @@ BPF_STRUCT_OPS(auction_stopping, struct task_struct *p, bool runnable)
 	struct auction_ctx      *gdata = get_ctx();
 	struct auction_runtime  *rt    = get_rt();
 	struct auction_task_ctx *tctx  = get_task_ctx(p);
+
+	set_cpu_hog_at(0);
 
 	if (cpuperf_mode == CPUPERF_UTIL) {
 		struct cpu_ctx *cc = get_cpu_ctx();

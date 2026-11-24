@@ -62,6 +62,8 @@ static const char *const stat_names[STAT_NR] = {
 	[STAT_FD_SERVE]     = "fd_serve",
 	[STAT_TIE_LOCAL]    = "tie_local",
 	[STAT_SYNC_HANDOFF] = "sync_handoff",
+	[STAT_PREEMPT]      = "preempt",
+	[STAT_STARVED_HOG]  = "starved_hog",
 };
 
 /*
@@ -247,6 +249,10 @@ enum {
 	OPT_SYNC_LOCAL,
 	OPT_SYNC_WAIT_US,
 	OPT_REVOKE_HOG_US,
+	OPT_WAKE_PREEMPT,
+	OPT_STARVED_BYPASS,
+	OPT_HOG_SLICES,
+	OPT_HOG_MIN_RUN_US,
 };
 
 static const struct option long_opts[] = {
@@ -273,6 +279,10 @@ static const struct option long_opts[] = {
 	{ "sync-local",    required_argument, NULL, OPT_SYNC_LOCAL },
 	{ "sync-wait-us",  required_argument, NULL, OPT_SYNC_WAIT_US },
 	{ "revoke-hog-us", required_argument, NULL, OPT_REVOKE_HOG_US },
+	{ "wake-preempt",  required_argument, NULL, OPT_WAKE_PREEMPT },
+	{ "starved-bypass", required_argument, NULL, OPT_STARVED_BYPASS },
+	{ "hog-slices",    required_argument, NULL, OPT_HOG_SLICES },
+	{ "hog-min-run-us", required_argument, NULL, OPT_HOG_MIN_RUN_US },
 	{ "help",          no_argument,       NULL, 'h' },
 	{ NULL, 0, NULL, 0 },
 };
@@ -297,6 +307,10 @@ struct knobs {
 	__u32 sync_local;
 	__u32 sync_wait_us;
 	__u32 revoke_hog_us;
+	__u32 wake_preempt;
+	__u32 starved_bypass;
+	__u32 hog_slices;
+	__u32 hog_min_run_us;
 };
 
 #define IDLE_PICK_AUTO 0xffu
@@ -333,6 +347,10 @@ apply_knobs(struct scx_A1349 *skel, const struct knobs *k, __u32 idle_pick)
 	skel->rodata->sync_local          = k->sync_local != 0;
 	skel->rodata->sync_wait_ns        = (__u64)k->sync_wait_us * 1000;
 	skel->rodata->revoke_hog_ns       = (__u64)k->revoke_hog_us * 1000;
+	skel->rodata->wake_preempt        = k->wake_preempt != 0;
+	skel->rodata->starved_bypass      = k->starved_bypass != 0;
+	skel->rodata->hog_slices          = k->hog_slices;
+	skel->rodata->hog_min_run_ns      = (__u64)k->hog_min_run_us * 1000;
 }
 
 static void
@@ -383,6 +401,15 @@ usage(const char *prog)
 		"                     waker's slice is capped to that bound\n"
 		"                     (default %u)\n"
 		"  --sync-wait-us N   bound for --sync-local, µs (default %u)\n"
+		"  --wake-preempt 0|1 an established φ>0 SCHED_NORMAL wake-up\n"
+		"                     preempts a CPU running a sustained hog past\n"
+		"                     hog-min-run-us (default %u)\n"
+		"  --starved-bypass 0|1  serve non-hog STARVED tasks ahead of hog\n"
+		"                     tier heads (default %u)\n"
+		"  --hog-slices N     burst/EWMA length in quanta to classify as a\n"
+		"                     sustained hog (default %u)\n"
+		"  --hog-min-run-us N minimum uninterrupted run (µs) before a hog CPU\n"
+		"                     can be preempted (default %u)\n"
 		"  --cpuperf MODE     max = leave cpuperf at maximum, util = set it\n"
 		"                     from CPU utilisation (schedutil) (default %s)\n"
 		"  --cpu-cap SPEC     override CPU capacities: LIST=CAP[,LIST=CAP],\n"
@@ -407,7 +434,8 @@ usage(const char *prog)
 		STARVED_WAIT_SLICES_DEF, CLUSTER_WAIT_SLICES_DEF,
 		W_BAR_EWMA_DEN_DEF, "", REVOKE_DEF, REVOKE_MIN_US_DEF,
 		FD_DISPATCH_DEF, TIE_K_DEF, NEUTRAL_PRIOR_DEF, SYNC_LOCAL_DEF,
-		SYNC_WAIT_US_DEF, "max", MAX_TIERS, MAX_TIERS);
+		SYNC_WAIT_US_DEF, WAKE_PREEMPT_DEF, STARVED_BYPASS_DEF,
+		HOG_SLICES_DEF, HOG_MIN_RUN_US_DEF, "max", MAX_TIERS, MAX_TIERS);
 }
 
 static bool
@@ -490,6 +518,10 @@ main(int argc, char **argv)
 		.cpuperf             = CPUPERF_MAX,
 		.sync_local          = SYNC_LOCAL_DEF,
 		.sync_wait_us        = SYNC_WAIT_US_DEF,
+		.wake_preempt        = WAKE_PREEMPT_DEF,
+		.starved_bypass      = STARVED_BYPASS_DEF,
+		.hog_slices          = HOG_SLICES_DEF,
+		.hog_min_run_us      = HOG_MIN_RUN_US_DEF,
 	};
 	__u32             *kp;
 
@@ -515,6 +547,10 @@ main(int argc, char **argv)
 		case OPT_SYNC_LOCAL:    kp = &k.sync_local;          goto knob;
 		case OPT_SYNC_WAIT_US:  kp = &k.sync_wait_us;        goto knob;
 		case OPT_REVOKE_HOG_US: kp = &k.revoke_hog_us;       goto knob;
+		case OPT_WAKE_PREEMPT:  kp = &k.wake_preempt;        goto knob;
+		case OPT_STARVED_BYPASS: kp = &k.starved_bypass;     goto knob;
+		case OPT_HOG_SLICES:    kp = &k.hog_slices;          goto knob;
+		case OPT_HOG_MIN_RUN_US: kp = &k.hog_min_run_us;     goto knob;
 		case OPT_TIER_GAP:      kp = &topts.tier_gap_pct;    goto knob;
 		case OPT_MAX_TIERS:     kp = &topts.max_tiers;       goto knob;
 		case OPT_IDLE_PICK:
@@ -598,16 +634,19 @@ main(int argc, char **argv)
 	    k.neutral_prior > 1 || k.tie_k > 7 || k.sync_local > 1 ||
 	    !k.sync_wait_us || k.sync_wait_us > 500000 ||
 	    !k.revoke_min_us || k.revoke_hog_us > 10000000 ||
+	    k.wake_preempt > 1 || k.starved_bypass > 1 ||
+	    !k.hog_slices || k.hog_slices > MAX_CONTRACT_LENGTH ||
 	    !topts.tier_gap_pct || topts.tier_gap_pct > 100 ||
 	    !topts.max_tiers || topts.max_tiers > MAX_TIERS) {
 		fprintf(stderr,
 			"Error: need 100 <= slice-us, quantum-us <= 500000, "
 			"0 < slice-e-pct <= 1000, starve-floor <= 100, "
 			"0 < tier-gap-pct <= 100, 1 <= max-tiers <= %u, "
+			"1 <= hog-slices <= %u, "
 			"tie-k <= 7, sync-wait-us <= 500000, "
 			"revoke-hog-us <= 10000000, 0/1 switches, "
 			"all other knobs > 0.\n",
-			MAX_TIERS);
+			MAX_TIERS, MAX_CONTRACT_LENGTH);
 		return 1;
 	}
 
@@ -666,13 +705,15 @@ restart:
 	       "starved_wait=%u cluster_wait=%u wbar_den=%u idle_pick=%s "
 	       "revoke=%u revoke_min_us=%u revoke_hog_us=%u fd_dispatch=%u "
 	       "tie_k=%u neutral_prior=%u sync_local=%u sync_wait_us=%u "
-	       "cpuperf=%s\n",
+	       "wake_preempt=%u starved_bypass=%u hog_slices=%u "
+	       "hog_min_run_us=%u cpuperf=%s\n",
 	       k.slice_us, k.slice_e_pct, k.quantum_us, k.budget_mul,
 	       k.replenish_div, k.starve_floor_pct, k.starved_wait_slices,
 	       k.cluster_wait_slices, k.w_bar_ewma_den,
 	       idle_pick_names[idle_pick], k.revoke, k.revoke_min_us,
 	       k.revoke_hog_us, k.fd_dispatch, k.tie_k, k.neutral_prior,
-	       k.sync_local, k.sync_wait_us, cpuperf_names[k.cpuperf]);
+	       k.sync_local, k.sync_wait_us, k.wake_preempt, k.starved_bypass,
+	       k.hog_slices, k.hog_min_run_us, cpuperf_names[k.cpuperf]);
 
 	link = SCX_OPS_ATTACH(skel, auction_ops, scx_A1349);
 

@@ -35,6 +35,10 @@
 #define SYNC_LOCAL_DEF          1u
 #define SYNC_WAIT_US_DEF        1000u
 #define TIE_K_DEF               0u
+#define WAKE_PREEMPT_DEF        1u
+#define STARVED_BYPASS_DEF      1u
+#define HOG_SLICES_DEF          3u
+#define HOG_MIN_RUN_US_DEF      500u
 
 #define MAX_TIERS           4u
 #define MAX_CPUS            512u
@@ -84,6 +88,8 @@ enum auction_stat {
 	STAT_FD_SERVE,
 	STAT_TIE_LOCAL,
 	STAT_SYNC_HANDOFF,
+	STAT_PREEMPT,        /* φ>0 wake-up preempted a sustained hog   */
+	STAT_STARVED_HOG,    /* non-hog STARVED served ahead of a hog   */
 	STAT_NR,
 };
 
