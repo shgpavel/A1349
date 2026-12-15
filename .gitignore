@@ -10,6 +10,9 @@ theory/**/*
 !theory/**/*.jpg
 !theory/**/*.jpeg
 
+# Lean model: sources tracked, build tree (theory/lean/.gitignore) not.
+!theory/lean/**
+
 events/**/*
 !events/**/
 !events/**/*.tex
