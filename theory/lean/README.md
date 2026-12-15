@@ -7,7 +7,7 @@ cp -al ~/dev/git/math/.lake/packages .lake/packages   # or: lake exe cache get
 lake build
 ```
 
-`A1349/Model.lean` holds the definitions: `m_κ`, `cost`, `φ`, the implementation's `φImpl`, eq. (single-unit-payment), the action/reward of one decision slot, and `BellmanSol`, a bounded Bellman solution for an arbitrary transition kernel. `A1349/Claims.lean` holds the claims.
+`A1349/Model.lean` holds the definitions: `m_κ`, `cost`, `φ`, the implementation's `φImpl`, eq. (single-unit-payment), the action/reward of one decision slot, and `BellmanSol`, a bounded Bellman solution for an arbitrary transition kernel. `A1349/Claims.lean` holds the claims. `A1349/V2/` is the hardened spec the next scheduler refactor implements.
 
 | Claim (line in s4 `main.tex`) | Verdict | Theorem |
 |---|---|---|
@@ -29,3 +29,38 @@ lake build
 | `encode(φ)` order-reversing, fits `u64` (1939–1957) | holds | `encodePhi_strictAnti`, `encodePhi_u64` |
 | cross-multiplied spill test (2392–2399) | holds | `spill_crossmul` |
 | STARVED floor, `W̄ ≥ 0` (2253, 2329) | holds | `starve_floor`, `ewma_bounds` |
+
+## v2 spec
+
+### Layer 1: one dispatch round (`V2/Mechanism.lean`)
+
+Bidders are the tasks queued in a tier, plus a free-core bidder worth `W̄_κ`. The bid is capped by the budget net of the contract's cost, `e = min(φ, B − c_κ·m)`, and the queue is ranked by `e + δ^m·W̄_κ`. The head wins if it beats the best rival, the free core included. It pays the critical value `p = R − δ^m·W̄_κ` and is charged `p + c_κ·m`.
+
+| Property | Theorem |
+|---|---|
+| at most one winner; it has the top score and beats the free core | `wins_unique`, `wins_efficient` |
+| `p` is the critical value; `p ≥ (1 − δ^m)·W̄ ≥ 0` | `wins_iff_price_lt`, `price_ge_free`, `price_nonneg` |
+| reduces to eq. (single-unit-payment) and the lone-winner form | `price_eq_thesis`, `price_lone` |
+| the winner can always pay: no exile, no retry | `v2_budget_feasible` |
+| IR: `v − charge = φ − p > 0` | `v2_ir` |
+| truthful is dominant, budgets included; allocation monotone | `v2_truthful`, `v2_monotone` |
+| charge `≥ c_κ·m` whatever `W̄` is | `v2_charge_ge_cost` |
+| v1 exile-and-retry is manipulable: the runner-up prices the leader out and wins at `5 < 6` | `exileRetry_manipulable` |
+| route by `φ_κ − (1 − δ^{m_κ})·W̄_κ`, the welfare of serving on κ versus leaving it free; `v` cancels | `route_welfare`, `route_indep_v` |
+| with `γ > σ`, every task of length `≥ l* = ⌈c_E/(c_P − c_E σ)⌉` is better on E; below `l*`, routing to P loses `< c_E` | `E_better_above_lstar`, `P_regret_below_lstar` |
+| the φ argmax is not monotone in `l` below `l*` (σ=1.28, γ=1.4: 3 quanta → E, 4 → P) | `phi_route_not_monotone` |
+
+### Layer 2: budget dynamics (`V2/Budget.lean`)
+
+One task's token bucket as `budget_replenish`/`budget_charge` run it, over arbitrary traces of sleeps and runs.
+
+| Property | Theorem |
+|---|---|
+| `0 ≤ B ≤ B^max` along every trace | `step_mem`, `final_mem` |
+| paid + left ≤ start + sleep credit | `paid_add_final_le`, `paid_le` |
+| wins costing `≥ π > 0` are at most `(B₀ + credit)/π`; no sleep: `B₀/π` | `nPaid_le`, `nPaid_le_of_no_sleep` |
+| v2 wins: at most `(B₀ + credit)/π`, `π = min c_κ·m`, whatever `W̄` and rivals do | `nPaid_eq_runs`, `v2_wins_le` |
+| wins asking `c ≤ 0` never drain the budget | `free_wins_forever` |
+| hog-only load: `W̄ ← 15W̄/16` decays to 0, and v1 and v2 prices are `≤ W̄`, so no floor tied to `W̄` survives | `ewmaZero_iter`, `payment_le_wbar`, `price_le_wbar`, `wbar_floor_vanishes` |
+
+Not covered yet: liveness (bounded wait through aging and STARVED) and the exact dynamic MDP (Banach, Clarke payments ≥ 0).
