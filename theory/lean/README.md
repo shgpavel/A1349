@@ -48,7 +48,17 @@ Bidders are the tasks queued in a tier, plus a free-core bidder worth `W̄_κ`. 
 | v1 exile-and-retry is manipulable: the runner-up prices the leader out and wins at `5 < 6` | `exileRetry_manipulable` |
 | route by `φ_κ − (1 − δ^{m_κ})·W̄_κ`, the welfare of serving on κ versus leaving it free; `v` cancels | `route_welfare`, `route_indep_v` |
 | with `γ > σ`, every task of length `≥ l* = ⌈c_E/(c_P − c_E σ)⌉` is better on E; below `l*`, routing to P loses `< c_E` | `E_better_above_lstar`, `P_regret_below_lstar` |
+| the loader's cost `c_E = L·c_P/(1 + Lσ)` (`γ = σ + 1/L`) gives `l* = L` | `lstar_of_cost` |
 | the φ argmax is not monotone in `l` below `l*` (σ=1.28, γ=1.4: 3 quanta → E, 4 → P) | `phi_route_not_monotone` |
+
+**Why the code has no `W̄` and no `δ`.** The `W̄` of v1 is a moving average of realised φ. The model's `W̄` is the value of a free core, all future work included: on a busy core `1/(1 − δ)` = 50 times larger. The scheduler reruns the auction at every slice, so a win commits the core for one slice, the same for every bid, and the real `W̄` cancels.
+
+| Property | Theorem |
+|---|---|
+| a core earning φ per quantum has `W̄ = φ/(1 − δ)` | `busy_core_value` |
+| one-slice contracts: same winner and same price as with `W̄ = 0`, for every `W̄` | `slice_wins_iff`, `slice_price_eq` |
+| burst-long contracts: the real `W̄` adds more than 4000 to a price (δ = 0.98, 200 per quantum) | `full_contract_wbar_matters` |
+| bids below 0 never set a winner or a price, so they can be ranked by φ | `filler_order_free` |
 
 ### Layer 2: budget dynamics (`V2/Budget.lean`)
 
@@ -68,9 +78,9 @@ One task's token bucket as `budget_replenish`/`budget_charge` run it, over arbit
 
 ### Layer 3: liveness (`V2/Liveness.lean`)
 
-The tier DSQs, `age_tier_dsqs`, STARVED and `serve_expired_starved` as an event trace. Everything else the scheduler does with a queued task is an arbitrary take or exile, so the bounds hold for any auction rule as long as phase 0 stays first in `ops.dispatch`.
+The tier DSQs, `age_tier_dsqs`, STARVED and `serve_expired_starved` as an event trace. Everything else the scheduler does with a queued task is an arbitrary take or exile, so the bounds hold for any auction rule.
 
-`Q`, `CW`, `SW` are `AGE_SCAN_PERIOD_NS`, `CLUSTER_MAX_WAIT_NS`, `STARVED_MAX_WAIT_NS`. `D` is the longest gap between two dispatches of a CPU, `r` the number of CPUs the task may run on, `N` the number of tasks that share one of them, `m ≥ N/r`.
+`Q`, `CW`, `SW` are `AGE_SCAN_PERIOD_NS`, `CLUSTER_MAX_WAIT_NS`, `STARVED_MAX_WAIT_NS`. `D` is the longest gap between two dispatches of a CPU that may serve STARVED first, `r` the number of CPUs the task may run on, `N` the number of tasks that share one of them, `m ≥ N/r`.
 
 | Property | Theorem |
 |---|---|
@@ -79,15 +89,15 @@ The tier DSQs, `age_tier_dsqs`, STARVED and `serve_expired_starved` as an event 
 | every enqueued task leaves the queue within `CW + Q + D + SW + m·D` | `wait_bound` |
 | without exile and budget floor (v2) and `SW ≤ CW`: `CW + Q + D + m·D`, `SW` drops out | `v2_wait_bound` |
 | the hypotheses can be met together | `exTrace`, `exTrace_fair` |
-| CPUs racing for the same STARVED entry: the code serves one task in total; going on to the next entry serves the `K` oldest | `race_first`, `race_next` |
+| CPUs racing for the same STARVED entry: giving up serves one task in total; going on to the next entry (the code) serves the `K` oldest | `race_first`, `race_next` |
 | prices alone give no liveness: a task whose sleep earns back each charge wins any number of times | `sleeper_wins_forever` |
 
 Assumed, not proved:
 
-- **`D`.** The kernel (v7.4, `kernel/sched/ext/ext.c`) calls `ops.dispatch` only when the slice is used up and the local DSQ is empty. From reading the code, the worst case is a sync handoff (1 ms), the wakee's slice, then a `wake_preempt` run: about `2·SLICE_E + 1 ms = 61 ms` plus tick rounding. RT and deadline tasks are ignored.
-- **Atomic dispatch.** `serve_expired_starved` breaks after a failed `scx_bpf_dsq_move`, so the code only has the `m·D` term with `m > N` when every dispatch races. The retry in `race_next` is what makes `m ≥ N/r` apply.
+- **`D`.** The kernel (v7.4, `kernel/sched/ext/ext.c`) calls `ops.dispatch` only when the slice is used up and the local DSQ is empty. From reading the code, the worst case is a sync handoff (1 ms), the wakee's slice, then a `wake_preempt` run: about `2·SLICE_E + 1 ms = 61 ms` plus tick rounding. While φ > 0 work waits, a CPU serves STARVED first at most once per `AGED_PERIOD_NS = 2·SLICE_E`, so `D ≈ 121 ms`. RT and deadline tasks are ignored.
+- **Atomic dispatch.** `scx_bpf_dsq_move` can lose a race. The code then goes on to the next entry (`race_next`).
 - A dequeue and re-enqueue from outside (renice, affinity change) restarts the wait.
 
-With the default constants and `D = 61 ms` the bound is `681 + 61·m` ms, below the 30 s watchdog for `m ≤ 480`.
+With the default constants and `D = 121 ms` the bound is `741 + 121·m` ms, below the 30 s watchdog for `m ≤ 241`.
 
 Not covered: the exact dynamic MDP (Banach, Clarke payments ≥ 0).

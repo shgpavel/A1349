@@ -206,6 +206,88 @@ theorem v2_monotone (S : Finset ι) (x : ι → Bidder) (i : ι) {r r' : ℝ} (h
 
 end V2
 
+/-! ## One-slice contracts: the real `W̄` cancels
+
+The `W̄` of the code is a moving average of realised `φ`.  The model's `W̄` is the value
+of a free core, all future work included, and is `1/(1 − δ)` times larger on a busy core
+(`busy_core_value`), so nothing measured with the average says that the model's `W̄` is
+negligible.  With contracts as long as the burst it is not.
+
+The scheduler reruns the auction at every slice, so a win commits the core for one slice,
+and so does leaving it idle: every bid, the idle one included, has `m = 1`.  Then `W̄`
+drops out of who wins and of the price, whatever its value.  Like the thesis's own
+single-slot payment, this takes `W̄` as one number that does not depend on who ran. -/
+
+section OneSlice
+
+variable {ι : Type*} [DecidableEq ι]
+
+/-- A core that earns `φ` in every quantum: `W̄ = φ + δ W̄` gives `W̄ = φ/(1 − δ)`. -/
+theorem busy_core_value {δ W φ : ℝ} (hδ : δ < 1) (h : W = φ + δ * W) : W = φ / (1 - δ) := by
+  rw [eq_div_iff (by linarith)]; linarith
+
+lemma fold_max_add_right (s : Finset ι) (a c : ℝ) (f : ι → ℝ) :
+    s.fold max (a + c) (fun j => f j + c) = s.fold max a f + c := by
+  induction s using Finset.induction_on with
+  | empty => simp
+  | insert x s hx ih => rw [Finset.fold_insert hx, Finset.fold_insert hx, ih, max_add_add_right]
+
+/-- Best rival score when idling, too, is a one-slice choice: `⟨0, 1⟩`. -/
+noncomputable def rivalSlice (δ W : ℝ) (S : Finset ι) (b : ι → Bid) (i : ι) : ℝ :=
+  (S.erase i).fold max ((⟨0, 1⟩ : Bid).score δ W) (fun j => (b j).score δ W)
+
+theorem rivalSlice_eq (δ W : ℝ) (S : Finset ι) (b : ι → Bid) (i : ι) (hm : ∀ j, (b j).m = 1) :
+    rivalSlice δ W S b i = rival δ 0 S b i + δ * W := by
+  unfold rivalSlice rival Bid.score
+  simp only [hm, pow_one, mul_zero, add_zero]
+  exact fold_max_add_right _ _ _ _
+
+/-- Same winner as with `W̄ = 0`, for every `W̄`. -/
+theorem slice_wins_iff (δ W : ℝ) (S : Finset ι) (b : ι → Bid) (i : ι) (hm : ∀ j, (b j).m = 1) :
+    (i ∈ S ∧ rivalSlice δ W S b i < (b i).score δ W) ↔ Wins δ 0 S b i := by
+  rw [rivalSlice_eq δ W S b i hm]
+  unfold Wins Bid.score
+  simp only [hm, pow_one, mul_zero, add_zero, add_lt_add_iff_right]
+
+/-- Same price as with `W̄ = 0`, for every `W̄`. -/
+theorem slice_price_eq (δ W : ℝ) (S : Finset ι) (b : ι → Bid) (i : ι) (hm : ∀ j, (b j).m = 1) :
+    rivalSlice δ W S b i - δ ^ (b i).m * W = price δ 0 S b i := by
+  rw [rivalSlice_eq δ W S b i hm]
+  unfold price
+  simp only [hm, pow_one, mul_zero, sub_zero, add_sub_cancel_right]
+
+/-- With contracts as long as the burst the real `W̄` does matter.  `δ = 0.98`, a core
+earning 200 per quantum (`W̄ = 10000`): a 1-quantum runner-up adds more than 4000 to the
+price of a 31-quantum winner. -/
+theorem full_contract_wbar_matters :
+    (200 : ℝ) / (1 - 49 / 50) = 10000 ∧
+      ∀ φj : ℝ, φj + 4000 < payment (49 / 50) 10000 φj 1 31 := by
+  refine ⟨by norm_num, fun φj => ?_⟩
+  unfold payment; norm_num
+
+/-- Negative bids never set a price or a winner, so the scheduler may order them freely
+(it ranks them by `φ`, which keeps the weight in play once budgets are drained). -/
+theorem filler_order_free (δ : ℝ) (S : Finset ι) (b b' : ι → Bid) (i : ι) (hbi : b i = b' i)
+    (h : ∀ j, (b j).e = (b' j).e ∨ ((b j).e < 0 ∧ (b' j).e < 0)) :
+    price δ 0 S b i = price δ 0 S b' i ∧ (Wins δ 0 S b i ↔ Wins δ 0 S b' i) := by
+  have key : ∀ s : Finset ι, s.fold max 0 (fun j => (b j).score δ 0)
+      = s.fold max 0 (fun j => (b' j).score δ 0) := by
+    intro s
+    induction s using Finset.induction_on with
+    | empty => rfl
+    | insert x s hx ih =>
+      have h0 : 0 ≤ s.fold max 0 (fun j => (b' j).score δ 0) :=
+        (Finset.le_fold_max _).mpr (Or.inl le_rfl)
+      rw [Finset.fold_insert hx, Finset.fold_insert hx, ih]
+      simp only [Bid.score, mul_zero, add_zero] at h0 ⊢
+      rcases h x with he | ⟨h1, h2⟩
+      · rw [he]
+      · rw [max_eq_right (h1.le.trans h0), max_eq_right (h2.le.trans h0)]
+  have hr : rival δ 0 S b i = rival δ 0 S b' i := key _
+  exact ⟨by unfold price; rw [hr, hbi], by unfold Wins; rw [hr, hbi]⟩
+
+end OneSlice
+
 /-! ## The v1 exile-and-retry loop can be gamed
 
 `auction_try_round` exiles a winner that cannot pay and reruns the auction on
@@ -328,6 +410,24 @@ theorem P_regret_below_lstar (h : pl.cE * pl.σ < pl.cP) {l : ℕ} (hl : l < lst
   have hc1 : (l : ℝ) * pl.σ ≤ ⌈(l : ℝ) * pl.σ⌉₊ := Nat.le_ceil _
   simp only [Platform.φ, Platform.cost, Platform.c, Platform.m]
   nlinarith [pl.cE_pos]
+
+/-- The loader's E cost for a cut-off of `L` quanta, `c_E = L c_P/(1 + Lσ)` (that is
+`γ = σ + 1/L`), gives `l* = L` exactly. -/
+theorem lstar_of_cost {L : ℕ} (h : pl.cE = L * pl.cP / (1 + L * pl.σ)) :
+    lstar pl = L ∧ pl.cE * pl.σ < pl.cP := by
+  have hL : (0 : ℝ) < 1 + L * pl.σ := by
+    have := mul_nonneg (Nat.cast_nonneg L : (0 : ℝ) ≤ L) pl.σ_pos.le
+    linarith
+  have hd : pl.cP - pl.cE * pl.σ = pl.cP / (1 + L * pl.σ) := by
+    rw [h]; field_simp; ring
+  have hpos : 0 < pl.cP / (1 + L * pl.σ) := div_pos pl.cP_pos hL
+  refine ⟨?_, by linarith⟩
+  have : pl.cE / (pl.cP - pl.cE * pl.σ) = L := by
+    rw [hd, h]
+    have := pl.cP_pos.ne'
+    field_simp
+  unfold lstar
+  rw [this, Nat.ceil_natCast]
 
 end Routing
 

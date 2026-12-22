@@ -7,23 +7,25 @@ public import A1349.V2.Budget
 
 The queues as `scx_A1349.bpf.c` runs them.  A queued task sits in a tier DSQ
 since its enqueue time `e`, or in STARVED under a key `k` with an insertion
-number `q` (the DSQ is ordered by key, equal keys by insertion).  Every
-`ops.dispatch` starts with phase 0:
+number `q` (the DSQ is ordered by key, equal keys by insertion).
 
-* `age_tier_dsqs`: if the last scan is at least `Q` old, every tier task that has
-  waited more than `CW` moves to STARVED, keyed by its enqueue time;
-* `serve_expired_starved`: the first STARVED entry this CPU may run is served if
-  it has waited more than `SW`.
+* `scan`, `age_tier_dsqs` at every `ops.dispatch`: if the last scan is at least `Q`
+  old, every tier task that has waited more than `CW` moves to STARVED, keyed by
+  its enqueue time.
+* `dispatch c`, an `ops.dispatch` of CPU `c` that may serve STARVED first: the scan,
+  then the first STARVED entry `c` may run is served if it has waited more than `SW`.
 
 Everything else the scheduler does with a queued task is an arbitrary `take`
 (auction win, steal, free disposal, direct dispatch, dequeue) or `exile` (tier to
 STARVED, keyed by now), at any time and in any number.  So the bound holds for
-every auction rule, as long as phase 0 stays first.
+every auction rule.
 
-Two things are assumed, not proved.  `Fair D c`: CPU `c` calls `ops.dispatch` at
-least once in every `D` ticks.  And a dispatch is atomic: the entry it picks is
-still queued when it moves it.  The code does not have that yet (`race_first`); going on
-to the next entry after a failed move restores it (`race_next`).
+Two things are assumed, not proved.  `Fair D c`: CPU `c` has a `dispatch` event at
+least once in every `D` ticks.  The code allows one per `AGED_PERIOD_NS` while
+`φ > 0` work waits, so `D` is that period plus the longest gap between two
+`ops.dispatch` calls.  And a dispatch is atomic: the entry it picks is still queued
+when it moves it.  A CPU that loses a race goes on to the next entry for that reason
+(`race_first`, `race_next`).
 -/
 
 @[expose] public section
@@ -54,6 +56,7 @@ inductive QEv (τ C : Type*)
   | exile (i : τ)
   | take (i : τ)
   | dispatch (c : C)
+  | scan
   | other
 
 /-- STARVED order: by key, equal keys by insertion. -/
@@ -92,6 +95,7 @@ inductive Step (P : Params) (allowed : τ → Finset C) (now n : ℕ) (s : St τ
   | pass (c : C) : (∀ j k q, (aged P now n s).loc j = .starved k q → c ∈ allowed j →
         ¬ k + P.SW < now) →
       Step P allowed now n s (.dispatch c) (aged P now n s)
+  | scan : Step P allowed now n s .scan (aged P now n s)
   | other : Step P allowed now n s .other s
 
 /-- A run of the system: events numbered `0, 1, …` with non-decreasing timestamps. -/
@@ -103,7 +107,7 @@ structure Trace (P : Params) (allowed : τ → Finset C) where
   init : st 0 = ⟨fun _ => .out, 0⟩
   step : ∀ n, Step P allowed (time n) n (st n) (ev n) (st (n + 1))
 
-/-- CPU `c` calls `ops.dispatch` at least once in every `D` ticks. -/
+/-- CPU `c` may serve STARVED first at least once in every `D` ticks. -/
 def Trace.Fair {P : Params} {allowed : τ → Finset C} (tr : Trace P allowed) (D : ℕ) (c : C) :
     Prop :=
   ∀ t, ∃ n, tr.ev n = .dispatch c ∧ t ≤ tr.time n ∧ tr.time n < t + D
@@ -162,6 +166,10 @@ lemma step_cases {P : Params} {allowed : τ → Finset C} {now n : ℕ} {s s' : 
       · right; right; right; right; right
         exact ⟨e, h1, h2, by simpa [update_of_ne hj] using h3⟩
   | pass c _ =>
+    rcases aged_cases P now n s j with h1 | ⟨e, h1, h2, h3⟩
+    · left; exact h1
+    · right; right; right; right; right; exact ⟨e, h1, h2, h3⟩
+  | scan =>
     rcases aged_cases P now n s j with h1 | ⟨e, h1, h2, h3⟩
     · left; exact h1
     · right; right; right; right; right; exact ⟨e, h1, h2, h3⟩
@@ -228,14 +236,17 @@ theorem starved_inv : ∀ (n : ℕ) (j : τ) (k q : ℕ), (tr.st n).loc j = .sta
     · exact ⟨by omega, le_rfl⟩
     · exact ⟨by omega, by omega⟩
 
-/-- Every non-zero `lastScan` is the time of an earlier dispatch that found the scan due. -/
+/-- Events that run `age_tier_dsqs`. -/
+def Scans (ev : QEv τ C) : Prop := ev = .scan ∨ ∃ c, ev = .dispatch c
+
+/-- Every non-zero `lastScan` is the time of an earlier event that found the scan due. -/
 theorem scan_inv : ∀ n : ℕ, (tr.st n).lastScan = 0 ∨
-    ∃ m < n, ∃ c, tr.ev m = .dispatch c ∧ tr.time m = (tr.st n).lastScan ∧
+    ∃ m < n, Scans (tr.ev m) ∧ tr.time m = (tr.st n).lastScan ∧
       (tr.st m).lastScan + P.Q ≤ tr.time m
   | 0 => by left; rw [tr.init]
   | n + 1 => by
     have key : (tr.st (n + 1)).lastScan = (tr.st n).lastScan ∨
-        ∃ c, tr.ev n = .dispatch c ∧ tr.time n = (tr.st (n + 1)).lastScan ∧
+        Scans (tr.ev n) ∧ tr.time n = (tr.st (n + 1)).lastScan ∧
           (tr.st n).lastScan + P.Q ≤ tr.time n := by
       have hs := tr.step n
       generalize tr.ev n = ev at hs ⊢
@@ -244,38 +255,48 @@ theorem scan_inv : ∀ n : ℕ, (tr.st n).lastScan = 0 ∨
       | serve c j k q _ _ =>
         unfold aged
         split_ifs with hd
-        · exact .inr ⟨c, rfl, rfl, hd⟩
+        · exact .inr ⟨.inr ⟨c, rfl⟩, rfl, hd⟩
         · exact .inl rfl
       | pass c _ =>
         unfold aged
         split_ifs with hd
-        · exact .inr ⟨c, rfl, rfl, hd⟩
+        · exact .inr ⟨.inr ⟨c, rfl⟩, rfl, hd⟩
+        · exact .inl rfl
+      | scan =>
+        unfold aged
+        split_ifs with hd
+        · exact .inr ⟨.inl rfl, rfl, hd⟩
         · exact .inl rfl
       | _ => exact .inl rfl
-    rcases key with h | ⟨c, h1, h2, h3⟩
+    rcases key with h | ⟨h1, h2, h3⟩
     · rw [h]
       rcases scan_inv n with h0 | ⟨m, hm, rest⟩
       · exact .inl h0
       · exact .inr ⟨m, by omega, rest⟩
-    · exact .inr ⟨n, by omega, c, h1, h2, h3⟩
+    · exact .inr ⟨n, by omega, h1, h2, h3⟩
 
-/-- A dispatch that finds the scan due takes every task that waited more than `CW` out
+/-- An event that finds the scan due takes every task that waited more than `CW` out
 of its tier. -/
-theorem scan_demotes {n : ℕ} {c : C} (hc : tr.ev n = .dispatch c)
+theorem scan_demotes {n : ℕ} (hc : Scans (tr.ev n))
     (hd : (tr.st n).lastScan + P.Q ≤ tr.time n) {i : τ} {e : ℕ}
     (hi : (tr.st n).loc i = .tier e) (he : e + P.CW < tr.time n) (e' : ℕ) :
     (tr.st (n + 1)).loc i ≠ .tier e' := by
   have ha : (aged P (tr.time n) n (tr.st n)).loc i = .starved e n := by
     simp [aged, hd, demote, hi, he]
   have hs := tr.step n
-  rw [hc] at hs
-  generalize tr.st (n + 1) = s' at hs ⊢
-  cases hs with
-  | pass _ _ => rw [ha]; simp
-  | serve _ j k q _ _ =>
-    by_cases hj : i = j
-    · subst hj; simp
-    · simp [update_of_ne hj, ha]
+  rcases hc with hc | ⟨c, hc⟩
+  · rw [hc] at hs
+    generalize tr.st (n + 1) = s' at hs ⊢
+    cases hs
+    rw [ha]; simp
+  · rw [hc] at hs
+    generalize tr.st (n + 1) = s' at hs ⊢
+    cases hs with
+    | pass _ _ => rw [ha]; simp
+    | serve _ j k q _ _ =>
+      by_cases hj : i = j
+      · subst hj; simp
+      · simp [update_of_ne hj, ha]
 
 /-! ## Bound 1: once in STARVED -/
 
@@ -407,19 +428,19 @@ theorem tier_bound {i : τ} {a D : ℕ} {c : C} (hc : tr.Fair D c) (hQ : 0 < P.Q
     have := tr.mono (not_lt.mp hle)
     omega
   -- a scan that is due after `CW` would have moved `i`
-  have hscan : ∀ n c', tr.ev n = .dispatch c' → tr.time a + P.CW < tr.time n → tr.time n < B →
+  have hscan : ∀ n, Scans (tr.ev n) → tr.time a + P.CW < tr.time n → tr.time n < B →
       (tr.st n).lastScan + P.Q ≤ tr.time n → False := by
-    intro n c' hev hlo hhi hd
+    intro n hev hlo hhi hd
     have han := hafter n (by omega)
     have h0 := hstay n (by omega) (fun n' _ h2 => lt_of_le_of_lt (tr.mono h2.le) hhi)
     exact tr.scan_demotes hev hd h0 hlo _ (hcon n han hhi h0)
   obtain ⟨n, hev, hlo, hhi⟩ := hc (tr.time a + P.CW + P.Q)
   by_cases hd : (tr.st n).lastScan + P.Q ≤ tr.time n
-  · exact hscan n c hev (by omega) (by omega) hd
-  · rcases tr.scan_inv n with h0 | ⟨m, hmn, c', hev', htm, hd'⟩
+  · exact hscan n (.inr ⟨c, hev⟩) (by omega) (by omega) hd
+  · rcases tr.scan_inv n with h0 | ⟨m, hmn, hev', htm, hd'⟩
     · omega
     · have := tr.mono hmn.le
-      exact hscan m c' hev' (by omega) (by omega) hd'
+      exact hscan m hev' (by omega) (by omega) hd'
 
 /-! ## The end-to-end bound -/
 
@@ -522,25 +543,25 @@ end Trace
 /-! ## Atomic dispatch: what a race costs
 
 `scx_bpf_dsq_move` fails when another CPU took the entry since the iterator saw it.
-`serve_expired_starved` then leaves its loop and serves nothing.  Take CPUs that read the
+`serve_expired_starved` used to leave its loop then and serve nothing.  Take CPUs that read the
 same expired STARVED list `l` before any of them moves an entry (no affinity limits). -/
 
 section Race
 
 variable {α : Type*} [DecidableEq α]
 
-/-- The code: try the first entry seen; if it is gone, give up. -/
+/-- Try the first entry seen; if it is gone, give up. -/
 def tryFirst (seen dsq : List α) : List α :=
   match seen with
   | [] => dsq
   | x :: _ => dsq.erase x
 
-/-- The fix: if the entry is gone, go on to the next one. -/
+/-- The code: if the entry is gone, go on to the next one. -/
 def tryNext : List α → List α → List α
   | [], dsq => dsq
   | x :: seen, dsq => if x ∈ dsq then dsq.erase x else tryNext seen dsq
 
-/-- However many CPUs race, the code serves one task. -/
+/-- Giving up, however many CPUs race serve one task. -/
 theorem race_first (x : α) (xs : List α) (h : (x :: xs).Nodup) (K : ℕ) :
     (tryFirst (x :: xs))^[K + 1] (x :: xs) = xs := by
   induction K with
@@ -558,7 +579,7 @@ lemma tryNext_suffix : ∀ (p r : List α), (p ++ r).Nodup → tryNext (p ++ r) 
     simp only [List.cons_append, tryNext, ha, ite_false]
     exact tryNext_suffix p r h'.2
 
-/-- With the fix, `K` racing CPUs serve the `K` oldest tasks. -/
+/-- Going on, `K` racing CPUs serve the `K` oldest tasks. -/
 theorem race_next (l : List α) (h : l.Nodup) (K : ℕ) : (tryNext l)^[K] l = l.drop K := by
   induction K with
   | zero => rfl
