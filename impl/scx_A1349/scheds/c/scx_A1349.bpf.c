@@ -124,6 +124,7 @@ const volatile u32 w_bar_ewma_den = W_BAR_EWMA_DEN_DEF;
 const volatile u32 starved_wait_slices = STARVED_WAIT_SLICES_DEF;
 
 #define STARVED_MAX_WAIT_NS ((u64)starved_wait_slices * QUANTUM)
+#define AGED_PERIOD_NS      (2 * AUCTION_SLICE_E)
 
 /*
  * Bound on how long a task may keep losing the auction in a tier DSQ.
@@ -241,6 +242,7 @@ struct {
 } stats SEC(".maps");
 
 struct cpu_ctx {
+	u64 aged_at;
 	u64 run_at;
 	u64 busy_ns;
 	u64 prev_busy;
@@ -1439,7 +1441,7 @@ starved_head_expired(u64 now)
  * task behind it whether or not that one had expired.
  */
 static __always_inline bool
-serve_expired_starved(s32 cpu, u64 now)
+serve_expired_starved(s32 cpu, u64 now, bool protect)
 {
 	struct task_struct *p;
 	bool served = false;
@@ -1459,7 +1461,7 @@ serve_expired_starved(s32 cpu, u64 now)
 			continue;
 		t = get_task_ctx(p);
 		if (t)
-			t->aged = 1;
+			t->aged = protect;
 		served = true;
 		break;
 	}
@@ -1764,8 +1766,9 @@ BPF_STRUCT_OPS(auction_dispatch, s32 cpu, struct task_struct *prev)
 {
 	struct auction_runtime *rt = get_rt();
 	struct auction_ctx *gdata = get_ctx();
+	struct cpu_ctx *cc;
 	u32 nt, tier, d;
-	u64 self_dsq, w_bar_self;
+	u64 self_dsq, w_bar_self, now;
 	int attempt;
 
 	if (!rt || !gdata)
@@ -1786,23 +1789,29 @@ BPF_STRUCT_OPS(auction_dispatch, s32 cpu, struct task_struct *prev)
 	/*
 	 * Phase 0 — liveness.  Tasks that have lost the tier auction for
 	 * CLUSTER_MAX_WAIT_NS are demoted to STARVED, and the STARVED head
-	 * gets the CPU once it has waited STARVED_MAX_WAIT_NS, whatever the
-	 * load on the auction queues.
+	 * gets the CPU once it has waited STARVED_MAX_WAIT_NS: at most once
+	 * per AGED_PERIOD_NS on each CPU while φ > 0 work is waiting, and
+	 * ahead of any φ ≤ 0 work otherwise.
 	 */
-	{
-		u64 now = bpf_ktime_get_ns();
+	now = bpf_ktime_get_ns();
+	age_tier_dsqs(now, nt);
+	cc = get_cpu_ctx();
+	if (cc && now - cc->aged_at >= AGED_PERIOD_NS &&
+	    serve_expired_starved(cpu, now, true)) {
+		cc->aged_at = now;
+		stat_inc(STAT_STARVED_AGED);
+		return;
+	}
 
-		age_tier_dsqs(now, nt);
-		if (serve_expired_starved(cpu, now)) {
+	if (!head_positive_for(self_dsq, cpu)) {
+		if (fd_dispatch && positive_elsewhere(cpu, tier, nt)) {
+			stat_inc(STAT_FD_SERVE);
+			return;
+		}
+		if (serve_expired_starved(cpu, now, false)) {
 			stat_inc(STAT_STARVED_AGED);
 			return;
 		}
-	}
-
-	if (fd_dispatch && !head_positive_for(self_dsq, cpu) &&
-	    positive_elsewhere(cpu, tier, nt)) {
-		stat_inc(STAT_FD_SERVE);
-		return;
 	}
 
 	/* Phase 0a — non-hog STARVED tasks never wait behind sustained hogs. */
