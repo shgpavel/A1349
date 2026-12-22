@@ -43,16 +43,14 @@ static const char *const stat_names[STAT_NR] = {
 	[STAT_ENQ_T1]       = "enq_e",
 	[STAT_ENQ_T2]       = "enq_t2",
 	[STAT_ENQ_T3]       = "enq_t3",
-	[STAT_ENQ_STARVED]  = "enq_starved",
+	[STAT_CAPPED]       = "capped",
 	[STAT_SPILL]        = "spill",
 	[STAT_PIN]          = "pin",
 	[STAT_DIRECT_IDLE]  = "direct_idle",
 	[STAT_AUCTION_WIN]  = "auction_win",
-	[STAT_EXILE]        = "exile",
 	[STAT_KEEP_PREV]    = "keep_prev",
 	[STAT_STEAL]        = "steal",
-	[STAT_STARVED_AGED] = "starved_aged",
-	[STAT_STARVED_IDLE] = "starved_idle",
+	[STAT_AGED]         = "aged",
 	[STAT_DEMOTE]       = "demote",
 	[STAT_NO_CTX]       = "no_ctx",
 	[STAT_REVOKE]       = "revoke",
@@ -60,7 +58,6 @@ static const char *const stat_names[STAT_NR] = {
 	[STAT_TIE_LOCAL]    = "tie_local",
 	[STAT_SYNC_HANDOFF] = "sync_handoff",
 	[STAT_PREEMPT]      = "preempt",
-	[STAT_STARVED_HOG]  = "starved_hog",
 };
 
 static __u32
@@ -189,8 +186,6 @@ enum {
 	OPT_QUANTUM_US,
 	OPT_BUDGET_MUL,
 	OPT_REPLENISH_DIV,
-	OPT_STARVE_FLOOR,
-	OPT_STARVED_WAIT,
 	OPT_CLUSTER_WAIT,
 	OPT_IDLE_PICK,
 	OPT_REVOKE,
@@ -207,7 +202,6 @@ enum {
 	OPT_SYNC_WAIT_US,
 	OPT_REVOKE_HOG_US,
 	OPT_WAKE_PREEMPT,
-	OPT_STARVED_BYPASS,
 	OPT_HOG_SLICES,
 	OPT_HOG_MIN_RUN_US,
 };
@@ -218,8 +212,6 @@ static const struct option long_opts[] = {
 	{ "quantum-us",    required_argument, NULL, OPT_QUANTUM_US },
 	{ "budget-mul",    required_argument, NULL, OPT_BUDGET_MUL },
 	{ "replenish-div", required_argument, NULL, OPT_REPLENISH_DIV },
-	{ "starve-floor",  required_argument, NULL, OPT_STARVE_FLOOR },
-	{ "starved-wait",  required_argument, NULL, OPT_STARVED_WAIT },
 	{ "cluster-wait",  required_argument, NULL, OPT_CLUSTER_WAIT },
 	{ "idle-pick",     required_argument, NULL, OPT_IDLE_PICK },
 	{ "revoke",        required_argument, NULL, OPT_REVOKE },
@@ -236,7 +228,6 @@ static const struct option long_opts[] = {
 	{ "sync-wait-us",  required_argument, NULL, OPT_SYNC_WAIT_US },
 	{ "revoke-hog-us", required_argument, NULL, OPT_REVOKE_HOG_US },
 	{ "wake-preempt",  required_argument, NULL, OPT_WAKE_PREEMPT },
-	{ "starved-bypass", required_argument, NULL, OPT_STARVED_BYPASS },
 	{ "hog-slices",    required_argument, NULL, OPT_HOG_SLICES },
 	{ "hog-min-run-us", required_argument, NULL, OPT_HOG_MIN_RUN_US },
 	{ "help",          no_argument,       NULL, 'h' },
@@ -249,8 +240,6 @@ struct knobs {
 	__u32 quantum_us;
 	__u32 budget_mul;
 	__u32 replenish_div;
-	__u32 starve_floor_pct;
-	__u32 starved_wait_slices;
 	__u32 cluster_wait_slices;
 	__u32 idle_pick;
 	__u32 revoke;
@@ -263,7 +252,6 @@ struct knobs {
 	__u32 sync_wait_us;
 	__u32 revoke_hog_us;
 	__u32 wake_preempt;
-	__u32 starved_bypass;
 	__u32 hog_slices;
 	__u32 hog_min_run_us;
 };
@@ -288,8 +276,6 @@ apply_knobs(struct scx_A1349 *skel, const struct knobs *k, __u32 idle_pick)
 	skel->rodata->quantum_ns          = (__u64)k->quantum_us * 1000;
 	skel->rodata->budget_mul          = k->budget_mul;
 	skel->rodata->replenish_div       = k->replenish_div;
-	skel->rodata->starve_floor_pct    = k->starve_floor_pct;
-	skel->rodata->starved_wait_slices = k->starved_wait_slices;
 	skel->rodata->cluster_wait_slices = k->cluster_wait_slices;
 	skel->rodata->idle_pick           = idle_pick;
 	skel->rodata->revoke_neg          = k->revoke != 0;
@@ -302,7 +288,6 @@ apply_knobs(struct scx_A1349 *skel, const struct knobs *k, __u32 idle_pick)
 	skel->rodata->sync_wait_ns        = (__u64)k->sync_wait_us * 1000;
 	skel->rodata->revoke_hog_ns       = (__u64)k->revoke_hog_us * 1000;
 	skel->rodata->wake_preempt        = k->wake_preempt != 0;
-	skel->rodata->starved_bypass      = k->starved_bypass != 0;
 	skel->rodata->hog_slices          = k->hog_slices;
 	skel->rodata->hog_min_run_ns      = (__u64)k->hog_min_run_us * 1000;
 }
@@ -325,23 +310,20 @@ usage(const char *prog)
 		"                     quanta (default: --slice-us)\n"
 		"  --budget-mul N     budget cap B_max = weight · N (default %u)\n"
 		"  --replenish-div N  budget += sleep_ns · weight / N (default %u)\n"
-		"  --starve-floor N   enqueue to STARVED below N %% of B_max,\n"
-		"                     0 disables (default %u)\n"
-		"  --starved-wait N   STARVED head wait bound, quanta (default %u)\n"
 		"  --cluster-wait N   tier DSQ wait bound, quanta (default %u)\n"
 		"  --idle-pick MODE   wake-up CPU pick: pscan = lowest idle CPU of\n"
 		"                     the fastest tiers, core = idle core by tier,\n"
 		"                     SMT/wake-affine aware (default: core, or\n"
 		"                     pscan when SMT is active%s)\n"
 		"  --revoke 0|1       end a φ<=0 task's slice at the tick when a\n"
-		"                     φ>0 bid this CPU would serve waits (default %u)\n"
+		"                     bid >= 0 this CPU would serve waits (default %u)\n"
 		"  --revoke-min-us N  minimum run before revocation (default %u)\n"
-		"  --fd-dispatch 0|1  serve φ>0 bids of other tiers and STARVED\n"
-		"                     before φ<=0 work (default %u)\n"
+		"  --fd-dispatch 0|1  serve bids >= 0 of other tiers before work that\n"
+		"                     bids less (default %u)\n"
 		"  --tie-k N          prefer, among the head and the next N\n"
 		"                     entries, one whose wake hint is this CPU:\n"
-		"                     equal φ in tier DSQs, any in STARVED;\n"
-		"                     0 = off, max 7 (default %u)\n"
+		"                     equal bids in tier DSQs; 0 = off, max 7\n"
+		"                     (default %u)\n"
 		"  --neutral-prior 0|1  new tasks start with length 0 instead of\n"
 		"                     one quantum (default %u)\n"
 		"  --revoke-hog-us N  a task short by its burst history is revocable\n"
@@ -353,11 +335,9 @@ usage(const char *prog)
 		"                     waker's slice is capped to that bound\n"
 		"                     (default %u)\n"
 		"  --sync-wait-us N   bound for --sync-local, µs (default %u)\n"
-		"  --wake-preempt 0|1 an established φ>0 SCHED_NORMAL wake-up\n"
-		"                     preempts a CPU running a sustained hog past\n"
+		"  --wake-preempt 0|1 an established SCHED_NORMAL wake-up that\n"
+		"                     bids >= 0 preempts a CPU running a sustained hog past\n"
 		"                     hog-min-run-us (default %u)\n"
-		"  --starved-bypass 0|1  serve non-hog STARVED tasks ahead of hog\n"
-		"                     tier heads (default %u)\n"
 		"  --hog-slices N     burst/EWMA length in quanta to classify as a\n"
 		"                     sustained hog (default %u)\n"
 		"  --hog-min-run-us N minimum uninterrupted run (µs) before a hog CPU\n"
@@ -373,18 +353,17 @@ usage(const char *prog)
 		"  --topology         print the detected topology and exit\n"
 		"\n"
 		"Pure VCG auction scheduler for heterogeneous CPUs (A1349 s4+).\n"
-		"No virtual time / no EEVDF — tasks ranked by φ_κ = v − c_κ · l\n"
-		"and the winner pays the runner-up's φ, never less than 0.\n"
-		"Tasks that cannot afford the payment fall back\n"
-		"to AUCTION_DSQ_STARVED, which is served oldest-first once its\n"
-		"head has waited long enough or the tiers run dry.\n",
+		"No virtual time / no EEVDF — tasks are ranked by their bid\n"
+		"  e = min(φ_κ, B − cost),  φ_κ = v − c_κ · l\n"
+		"and a winner pays the runner-up's bid, never less than 0, plus\n"
+		"c_κ per quantum of CPU time.  Tasks that wait --cluster-wait\n"
+		"quanta move to AUCTION_DSQ_AGED, which is served oldest first.\n",
 		basename((char *)prog), COST_P_DEF,
 		SLICE_P_US_DEF, SLICE_E_PCT_DEF, BUDGET_MUL_DEF,
-		REPLENISH_DIV_DEF, STARVE_FLOOR_PCT_DEF,
-		STARVED_WAIT_SLICES_DEF, CLUSTER_WAIT_SLICES_DEF,
+		REPLENISH_DIV_DEF, CLUSTER_WAIT_SLICES_DEF,
 		"", REVOKE_DEF, REVOKE_MIN_US_DEF,
 		FD_DISPATCH_DEF, TIE_K_DEF, NEUTRAL_PRIOR_DEF, SYNC_LOCAL_DEF,
-		SYNC_WAIT_US_DEF, WAKE_PREEMPT_DEF, STARVED_BYPASS_DEF,
+		SYNC_WAIT_US_DEF, WAKE_PREEMPT_DEF,
 		HOG_SLICES_DEF, HOG_MIN_RUN_US_DEF, "max", MAX_TIERS, MAX_TIERS);
 }
 
@@ -453,8 +432,6 @@ main(int argc, char **argv)
 		.quantum_us          = 0,
 		.budget_mul          = BUDGET_MUL_DEF,
 		.replenish_div       = REPLENISH_DIV_DEF,
-		.starve_floor_pct    = STARVE_FLOOR_PCT_DEF,
-		.starved_wait_slices = STARVED_WAIT_SLICES_DEF,
 		.cluster_wait_slices = CLUSTER_WAIT_SLICES_DEF,
 		.idle_pick           = IDLE_PICK_AUTO,
 		.revoke              = REVOKE_DEF,
@@ -466,7 +443,6 @@ main(int argc, char **argv)
 		.sync_local          = SYNC_LOCAL_DEF,
 		.sync_wait_us        = SYNC_WAIT_US_DEF,
 		.wake_preempt        = WAKE_PREEMPT_DEF,
-		.starved_bypass      = STARVED_BYPASS_DEF,
 		.hog_slices          = HOG_SLICES_DEF,
 		.hog_min_run_us      = HOG_MIN_RUN_US_DEF,
 	};
@@ -483,8 +459,6 @@ main(int argc, char **argv)
 		case OPT_QUANTUM_US:    kp = &k.quantum_us;          goto knob;
 		case OPT_BUDGET_MUL:    kp = &k.budget_mul;          goto knob;
 		case OPT_REPLENISH_DIV: kp = &k.replenish_div;       goto knob;
-		case OPT_STARVE_FLOOR:  kp = &k.starve_floor_pct;    goto knob;
-		case OPT_STARVED_WAIT:  kp = &k.starved_wait_slices; goto knob;
 		case OPT_CLUSTER_WAIT:  kp = &k.cluster_wait_slices; goto knob;
 		case OPT_REVOKE:        kp = &k.revoke;              goto knob;
 		case OPT_REVOKE_MIN_US: kp = &k.revoke_min_us;       goto knob;
@@ -495,7 +469,6 @@ main(int argc, char **argv)
 		case OPT_SYNC_WAIT_US:  kp = &k.sync_wait_us;        goto knob;
 		case OPT_REVOKE_HOG_US: kp = &k.revoke_hog_us;       goto knob;
 		case OPT_WAKE_PREEMPT:  kp = &k.wake_preempt;        goto knob;
-		case OPT_STARVED_BYPASS: kp = &k.starved_bypass;     goto knob;
 		case OPT_HOG_SLICES:    kp = &k.hog_slices;          goto knob;
 		case OPT_HOG_MIN_RUN_US: kp = &k.hog_min_run_us;     goto knob;
 		case OPT_TIER_GAP:      kp = &topts.tier_gap_pct;    goto knob;
@@ -553,26 +526,26 @@ main(int argc, char **argv)
 	if (!k.revoke_hog_us)
 		k.revoke_hog_us = 2 * k.quantum_us;
 
-	if (cost_p == 0) {
-		fprintf(stderr, "Error: cost_p must be > 0.\n");
+	if (!cost_p || cost_p > 1000000) {
+		fprintf(stderr, "Error: need 0 < cost_p <= 1000000.\n");
 		return 1;
 	}
 	if (k.slice_us < 100 || k.slice_us > 500000 ||
 	    k.quantum_us < 100 || k.quantum_us > 500000 ||
 	    !k.slice_e_pct || k.slice_e_pct > 1000 ||
-	    !k.budget_mul || !k.replenish_div || k.starve_floor_pct > 100 ||
-	    !k.starved_wait_slices || !k.cluster_wait_slices ||
+	    !k.budget_mul || k.budget_mul > 1000000 ||
+	    !k.replenish_div || !k.cluster_wait_slices ||
 	    k.revoke > 1 || k.fd_dispatch > 1 ||
 	    k.neutral_prior > 1 || k.tie_k > 7 || k.sync_local > 1 ||
 	    !k.sync_wait_us || k.sync_wait_us > 500000 ||
 	    !k.revoke_min_us || k.revoke_hog_us > 10000000 ||
-	    k.wake_preempt > 1 || k.starved_bypass > 1 ||
+	    k.wake_preempt > 1 ||
 	    !k.hog_slices || k.hog_slices > MAX_CONTRACT_LENGTH ||
 	    !topts.tier_gap_pct || topts.tier_gap_pct > 100 ||
 	    !topts.max_tiers || topts.max_tiers > MAX_TIERS) {
 		fprintf(stderr,
 			"Error: need 100 <= slice-us, quantum-us <= 500000, "
-			"0 < slice-e-pct <= 1000, starve-floor <= 100, "
+			"0 < slice-e-pct <= 1000, 0 < budget-mul <= 1000000, "
 			"0 < tier-gap-pct <= 100, 1 <= max-tiers <= %u, "
 			"1 <= hog-slices <= %u, "
 			"tie-k <= 7, sync-wait-us <= 500000, "
@@ -629,18 +602,16 @@ restart:
 	print_topology(&topo, cost_p, cost_e, cost_e_user);
 
 	printf("scx_A1349: slice_us=%u slice_e_pct=%u quantum_us=%u "
-	       "budget_mul=%u replenish_div=%u starve_floor=%u%% "
-	       "starved_wait=%u cluster_wait=%u idle_pick=%s "
+	       "budget_mul=%u replenish_div=%u cluster_wait=%u idle_pick=%s "
 	       "revoke=%u revoke_min_us=%u revoke_hog_us=%u fd_dispatch=%u "
 	       "tie_k=%u neutral_prior=%u sync_local=%u sync_wait_us=%u "
-	       "wake_preempt=%u starved_bypass=%u hog_slices=%u "
+	       "wake_preempt=%u hog_slices=%u "
 	       "hog_min_run_us=%u cpuperf=%s\n",
 	       k.slice_us, k.slice_e_pct, k.quantum_us, k.budget_mul,
-	       k.replenish_div, k.starve_floor_pct, k.starved_wait_slices,
-	       k.cluster_wait_slices,
+	       k.replenish_div, k.cluster_wait_slices,
 	       idle_pick_names[idle_pick], k.revoke, k.revoke_min_us,
 	       k.revoke_hog_us, k.fd_dispatch, k.tie_k, k.neutral_prior,
-	       k.sync_local, k.sync_wait_us, k.wake_preempt, k.starved_bypass,
+	       k.sync_local, k.sync_wait_us, k.wake_preempt,
 	       k.hog_slices, k.hog_min_run_us, cpuperf_names[k.cpuperf]);
 
 	link = SCX_OPS_ATTACH(skel, auction_ops, scx_A1349);

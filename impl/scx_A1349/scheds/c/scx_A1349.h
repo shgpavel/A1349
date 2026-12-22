@@ -13,12 +13,13 @@
 /* Default per-quantum P-core cost c_P. */
 #define COST_P_DEF          1024u
 
+/* Budgets are kept in units of 2^-BUDGET_SHIFT. */
+#define BUDGET_SHIFT        10
+
 #define SLICE_P_US_DEF          20000u
 #define SLICE_E_PCT_DEF         150u
 #define BUDGET_MUL_DEF          16u
 #define REPLENISH_DIV_DEF       6000000u
-#define STARVE_FLOOR_PCT_DEF    10u
-#define STARVED_WAIT_SLICES_DEF 5u
 #define CLUSTER_WAIT_SLICES_DEF 25u
 #define REVOKE_MIN_US_DEF       1000u
 #define REVOKE_DEF              1u
@@ -28,7 +29,6 @@
 #define SYNC_WAIT_US_DEF        1000u
 #define TIE_K_DEF               0u
 #define WAKE_PREEMPT_DEF        1u
-#define STARVED_BYPASS_DEF      1u
 #define HOG_SLICES_DEF          3u
 #define HOG_MIN_RUN_US_DEF      500u
 
@@ -63,24 +63,21 @@ enum auction_stat {
 	STAT_ENQ_T1,
 	STAT_ENQ_T2,
 	STAT_ENQ_T3,
-	STAT_ENQ_STARVED,    /* budget floor hit at enqueue             */
+	STAT_CAPPED,         /* φ > 0 enqueue bidding its budget        */
 	STAT_SPILL,          /* spill to a slower tier                  */
 	STAT_PIN,            /* wake-up pinned to idle prev_cpu         */
 	STAT_DIRECT_IDLE,    /* select_cpu direct dispatch to idle CPU  */
 	STAT_AUCTION_WIN,    /* auction winner dispatched               */
-	STAT_EXILE,          /* auction winner could not pay → STARVED  */
 	STAT_KEEP_PREV,      /* incumbent won against the queue head    */
 	STAT_STEAL,          /* cross-tier steal                        */
-	STAT_STARVED_AGED,   /* STARVED head served by the age bound    */
-	STAT_STARVED_IDLE,   /* STARVED served because tiers are empty  */
-	STAT_DEMOTE,         /* tier DSQ wait bound hit → STARVED       */
+	STAT_AGED,           /* AGED task served                        */
+	STAT_DEMOTE,         /* tier DSQ wait bound hit → AGED          */
 	STAT_NO_CTX,         /* enqueue without task ctx → global DSQ   */
 	STAT_REVOKE,
 	STAT_FD_SERVE,
 	STAT_TIE_LOCAL,
 	STAT_SYNC_HANDOFF,
-	STAT_PREEMPT,        /* φ>0 wake-up preempted a sustained hog   */
-	STAT_STARVED_HOG,    /* non-hog STARVED served ahead of a hog   */
+	STAT_PREEMPT,        /* bidding wake-up preempted a hog         */
 	STAT_NR,
 };
 
