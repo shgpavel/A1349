@@ -1449,18 +1449,18 @@ serve_expired_starved(s32 cpu, u64 now)
 
 	bpf_for_each(scx_dsq, p, AUCTION_DSQ_STARVED, 0) {
 		u64 since = p->scx.dsq_vtime;
-
 		struct auction_task_ctx *t;
 
 		if (!bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
 			continue;
-		if (now > since && now - since > STARVED_MAX_WAIT_NS) {
-			served = scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p,
-						  SCX_DSQ_LOCAL, 0);
-			t = served ? get_task_ctx(p) : NULL;
-			if (t)
-				t->aged = 1;
-		}
+		if (now <= since || now - since <= STARVED_MAX_WAIT_NS)
+			break;
+		if (!scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p, SCX_DSQ_LOCAL, 0))
+			continue;
+		t = get_task_ctx(p);
+		if (t)
+			t->aged = 1;
+		served = true;
 		break;
 	}
 	return served;
