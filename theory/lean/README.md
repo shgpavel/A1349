@@ -63,4 +63,31 @@ One task's token bucket as `budget_replenish`/`budget_charge` run it, over arbit
 | wins asking `c ≤ 0` never drain the budget | `free_wins_forever` |
 | hog-only load: `W̄ ← 15W̄/16` decays to 0, and v1 and v2 prices are `≤ W̄`, so no floor tied to `W̄` survives | `ewmaZero_iter`, `payment_le_wbar`, `price_le_wbar`, `wbar_floor_vanishes` |
 
-Not covered yet: liveness (bounded wait through aging and STARVED) and the exact dynamic MDP (Banach, Clarke payments ≥ 0).
+| charged `χ` per unit of time run, a budget funds at most `(B₀ + ρ·sleep)/χ` of CPU time | `funded_time_le` |
+| with today's constants a nice-0 task is funded for 125/384 ns of P time per ns of sleep (25 % duty) | `nice0_duty` |
+
+### Layer 3: liveness (`V2/Liveness.lean`)
+
+The tier DSQs, `age_tier_dsqs`, STARVED and `serve_expired_starved` as an event trace. Everything else the scheduler does with a queued task is an arbitrary take or exile, so the bounds hold for any auction rule as long as phase 0 stays first in `ops.dispatch`.
+
+`Q`, `CW`, `SW` are `AGE_SCAN_PERIOD_NS`, `CLUSTER_MAX_WAIT_NS`, `STARVED_MAX_WAIT_NS`. `D` is the longest gap between two dispatches of a CPU, `r` the number of CPUs the task may run on, `N` the number of tasks that share one of them, `m ≥ N/r`.
+
+| Property | Theorem |
+|---|---|
+| a task leaves its tier DSQ within `CW + Q + D` | `tier_bound` |
+| an expired STARVED task is served within `m·D`, where `m > (tasks ahead)/r` | `starved_bound` |
+| every enqueued task leaves the queue within `CW + Q + D + SW + m·D` | `wait_bound` |
+| without exile and budget floor (v2) and `SW ≤ CW`: `CW + Q + D + m·D`, `SW` drops out | `v2_wait_bound` |
+| the hypotheses can be met together | `exTrace`, `exTrace_fair` |
+| CPUs racing for the same STARVED entry: the code serves one task in total; going on to the next entry serves the `K` oldest | `race_first`, `race_next` |
+| prices alone give no liveness: a task whose sleep earns back each charge wins any number of times | `sleeper_wins_forever` |
+
+Assumed, not proved:
+
+- **`D`.** The kernel (v7.4, `kernel/sched/ext/ext.c`) calls `ops.dispatch` only when the slice is used up and the local DSQ is empty. From reading the code, the worst case is a sync handoff (1 ms), the wakee's slice, then a `wake_preempt` run: about `2·SLICE_E + 1 ms = 61 ms` plus tick rounding. RT and deadline tasks are ignored.
+- **Atomic dispatch.** `serve_expired_starved` breaks after a failed `scx_bpf_dsq_move`, so the code only has the `m·D` term with `m > N` when every dispatch races. The retry in `race_next` is what makes `m ≥ N/r` apply.
+- A dequeue and re-enqueue from outside (renice, affinity change) restarts the wait.
+
+With the default constants and `D = 61 ms` the bound is `681 + 61·m` ms, below the 30 s watchdog for `m ≤ 480`.
+
+Not covered: the exact dynamic MDP (Banach, Clarke payments ≥ 0).

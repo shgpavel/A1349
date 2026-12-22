@@ -253,7 +253,56 @@ theorem v2_wins_le {π B : ℝ} (hπ : 0 < π) (h0 : 0 ≤ B) (h1 : B ≤ k.Bmax
   rw [← k.nPaid_eq_runs hπ.le es h]
   exact k.nPaid_le hπ es h0 h1
 
+/-! ## How much CPU time a budget funds
+
+If a run is charged per unit of time, `c = χ · t`, the budget is a bandwidth limit. -/
+
+/-- Total sleep in a trace. -/
+noncomputable def slept : List Ev → ℝ
+  | [] => 0
+  | .sleep Δ :: es => max Δ 0 + slept es
+  | .run _ :: es => slept es
+
+/-- Total charge asked for in a trace. -/
+def asked : List Ev → ℝ
+  | [] => 0
+  | .sleep _ :: es => asked es
+  | .run c :: es => c + asked es
+
+theorem earned_le : ∀ es : List Ev, k.earned es ≤ k.ρ * slept es
+  | [] => by simp [earned, slept]
+  | .sleep Δ :: es => by
+    have h1 := earned_le es
+    have h2 : k.credit Δ ≤ k.ρ * max Δ 0 := mul_le_mul_of_nonneg_left (min_le_left _ _) k.ρ_nonneg
+    simp only [earned, slept]; linarith
+  | .run _ :: es => by simpa [earned, slept] using earned_le es
+
+theorem paid_eq_asked : ∀ {B : ℝ} (es : List Ev), k.V2Trace 0 B es → k.paid B es = asked es
+  | _, [], _ => rfl
+  | B, .sleep Δ :: es, h => by simpa [paid, asked, charged] using paid_eq_asked es h
+  | B, .run c :: es, h => by
+    have ht : take B c = c := by unfold take; rw [max_eq_left h.1.1, min_eq_left h.1.2]
+    simp only [paid, asked, charged, ht]
+    rw [paid_eq_asked es h.2]
+
+/-- Funded CPU time `R` (charged `χ` per unit) is at most `(B₀ + ρ · S)/χ` for total sleep
+`S`: a burst of `B₀/χ`, then `ρ/χ` of CPU time per unit of sleep. -/
+theorem funded_time_le {χ B R : ℝ} (hχ : 0 < χ) (h0 : 0 ≤ B) (h1 : B ≤ k.Bmax) (es : List Ev)
+    (h : k.V2Trace 0 B es) (hR : asked es = χ * R) : R ≤ (B + k.ρ * slept es) / χ := by
+  rw [le_div_iff₀ hχ]
+  have := k.paid_le es h0 h1
+  rw [k.paid_eq_asked es h] at this
+  linarith [k.earned_le es]
+
 end Bucket
+
+/-- The current constants (`REPLENISH_DIV = 6·10⁶`, `c_P = 1024`, `Q = 20` ms, in ns): the
+weight sets the ratio `ρ/χ`.  For nice 0 (`w = 100`) it is `125/384 ≈ 0.33` ns of P time
+per ns of sleep, a duty cycle of `125/509 ≈ 25 %`. -/
+theorem nice0_duty :
+    ((100 : ℝ) / (6 * 10 ^ 6)) / (1024 / (20 * 10 ^ 6)) = 125 / 384 ∧
+      (125 / 384 : ℝ) / (1 + 125 / 384) = 125 / 509 := by
+  constructor <;> norm_num
 
 /-- A run that asks for `c` with `π ≤ c ≤ B` (a v2 win) is counted by `nPaid π`. -/
 theorem v2_win_counts {B c π : ℝ} (hπc : π ≤ c) (hcB : c ≤ B) (hπ : 0 ≤ π) :
