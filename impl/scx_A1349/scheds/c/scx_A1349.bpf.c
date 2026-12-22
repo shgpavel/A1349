@@ -5,11 +5,10 @@
  * Direct mapping of the A1349 mathematical model (theory §2.4) onto sched_ext.
  * Unlike the legacy hybrid s4 implementation, this contains NO virtual time
  * machinery (V(t), ve, vd, lag).  Tasks are ordered inside per-tier DSQs
- * by their effective auction value φ_κ; the VCG payment is computed exactly
- * from a peek of the top-1 / top-2 candidates at dispatch time, per the
- * single-slot formula (eq:single-unit-payment):
- *
- *   p_{i*} = φ_κ(θ_j) + (δ^{m_κ(l_j)} − δ^{m_κ(l_{i*})}) · \bar W_κ
+ * by their effective auction value φ_κ; the winner of a contested round pays
+ * the runner-up's φ, never less than 0.  A round commits the core for one
+ * slice, the same for every bidder, so the model's continuation value \bar W_κ
+ * cancels out of the price (theory/lean, V2/Mechanism.lean).
  *
  * where:
  *   φ_κ(θ_i)  effective value of task i on tier κ ∈ {0 … T−1} (tier 0 = P,
@@ -19,10 +18,6 @@
  *             charges ⌈l_i · σ⌉ quanta on E; see phi_on())
  *   l_q         task length in quanta, from the CPU burst estimate
  *   j           runner-up task in the same tier queue
- *   m_κ(l)      contract length in quanta on tier κ
- *   δ           discount factor (model §2.4, MDP Bellman)
- *   \bar W_κ    EWMA of realised φ_κ on tier κ — proxy for the expected
- *               future welfare when the core returns to the free pool
  *
  * Budget discipline (theory Proposition 1):  if p_{i*} > B_{i*}^t, the
  * winner cannot afford the auction.  i* is moved to AUCTION_DSQ_STARVED;
@@ -100,16 +95,8 @@ const volatile u64 quantum_ns  = SLICE_P_US_DEF * 1000ULL;
  */
 #define PHI_BIAS            (1ULL << 62)
 
-/*
- * Burst lengths above L quanta are clamped: l_i ∈ {1, …, L} in the model,
- * and δ^m has floored long before that.
- */
+/* Burst lengths above L quanta are clamped: l_i ∈ {1, …, L} in the model. */
 #define LEN_CAP_NS          ((u64)MAX_CONTRACT_LENGTH * QUANTUM)
-
-/* \bar W_κ EWMA: \bar W ← ((W_BAR_EWMA_DEN − 1) · \bar W + W_realised) / DEN. */
-const volatile u32 w_bar_ewma_den = W_BAR_EWMA_DEN_DEF;
-
-#define W_BAR_EWMA_DEN      w_bar_ewma_den
 
 /* DSQ identifiers: one auction DSQ per tier, plus STARVED. */
 #define TIER_DSQ_BASE       1ULL
@@ -166,41 +153,12 @@ const volatile u64  hog_min_run_ns = HOG_MIN_RUN_US_DEF * 1000ULL;
 
 /* ── maps ────────────────────────────────────────────────────────────────── */
 
-/*
- * BPF-owned runtime estimator state.  Userspace must NOT update.
- *   w_bar[κ]  EWMA of realised φ_κ per tier, fixed point (× DELTA_SCALE).
- *             Approximates the Bellman expectation \bar W_κ of theory
- *             §2.4.  Kept in fixed point so that small samples move it: in
- *             plain φ units (15·W̄ + r)/16 never leaves 0 for r ≤ 15.
- */
-struct auction_runtime {
-	u64 w_bar[MAX_TIERS];
-};
-
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 1);
 	__uint(key_size, sizeof(u32));
 	__uint(value_size, sizeof(struct auction_ctx));
 } global_data SEC(".maps");
-
-struct {
-	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, 1);
-	__uint(key_size, sizeof(u32));
-	__uint(value_size, sizeof(struct auction_runtime));
-} runtime_data SEC(".maps");
-
-/*
- * Precomputed discount table.  delta_table[m] = round(δ^m · DELTA_SCALE).
- * Populated by userspace before attach; BPF treats it as RO.
- */
-struct {
-	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, MAX_CONTRACT_LENGTH);
-	__uint(key_size, sizeof(u32));
-	__uint(value_size, sizeof(u64));
-} delta_table SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -283,7 +241,6 @@ struct {
  *   len_est_ns     EWMA of completed bursts (wake-up → sleep) — proxy for l_i
  *   enq_at_ns      bpf_ktime of the last insert into a tier DSQ
  *   phi_enq        φ_κ chosen at enqueue; the runner-up value j in payments
- *   m_enq          contract length m_κ(l_i) used in the VCG payment
  *   weight_cached  stale-safe copy of p->scx.weight
  *   wake_prev_cpu  prev_cpu captured in select_cpu (cache-warm hint)
  *   wake_hint      CPU the task is expected to run on next: the waker's
@@ -306,7 +263,6 @@ struct auction_task_ctx {
 	u64 len_est_ns;
 	u64 enq_at_ns;
 	s64 phi_enq;
-	u32 m_enq;
 	u32 weight_cached;
 	s32 wake_prev_cpu;
 	s32 wake_hint;
@@ -335,13 +291,6 @@ get_ctx(void)
 {
 	u32 key = 0;
 	return bpf_map_lookup_elem(&global_data, &key);
-}
-
-static __always_inline struct auction_runtime *
-get_rt(void)
-{
-	u32 key = 0;
-	return bpf_map_lookup_elem(&runtime_data, &key);
 }
 
 /* Task storage is allocated in ops.init_task; hot paths only look it up. */
@@ -453,7 +402,7 @@ key_positive(u64 key)
 }
 
 /*
- * Length l_i used for φ and m.  The completed-burst EWMA lags a task whose
+ * Length l_i used for φ.  The completed-burst EWMA lags a task whose
  * current burst is already longer, so the running burst is a lower bound:
  * a CPU hog that never sleeps is priced by how long it has actually held
  * the CPU, not by a stale estimate.
@@ -473,12 +422,10 @@ task_len_ns(const struct auction_task_ctx *tctx)
 }
 
 /*
- * φ_κ and m_κ of a task on tier κ (eq:phi, rescaled to weight-units).
+ * φ_κ of a task on tier κ (eq:phi, rescaled to weight-units).
  *
  *   l_q  = round(len_ns / QUANTUM)     (length in quanta, integer)
  *   φ_κ  = 2·w · η_κ/η_0 − c_κ · l_q
- *   m_0(l) = l,  m_κ(l) = ⌈l · η_0/η_κ⌉,  l = ⌈len_ns / QUANTUM⌉ ≥ 1,
- *   saturating at MAX_CONTRACT_LENGTH − 1 (lookup-table bound).
  *
  * Earlier (weight × ns) formulation produced |φ| ≈ 1e10, which dominated
  * the budget scale and pushed VCG payments to either clamp at zero (free)
@@ -496,8 +443,7 @@ task_len_ns(const struct auction_task_ctx *tctx)
  * dominates the value.
  */
 static __always_inline s64
-phi_on(const struct auction_ctx *gdata, u32 weight, u64 len_ns, u32 tier,
-       u32 *m_out)
+phi_on(const struct auction_ctx *gdata, u32 weight, u64 len_ns, u32 tier)
 {
 	u32 t = tier < MAX_TIERS ? tier : MAX_TIERS - 1;
 	u64 cap0 = gdata->tier_cap[0] ?: CAPACITY_SCALE;
@@ -506,17 +452,6 @@ phi_on(const struct auction_ctx *gdata, u32 weight, u64 len_ns, u32 tier,
 	u64 v = (u64)weight * capt / cap0;
 	u64 l_q = (len_ns + QUANTUM / 2) / QUANTUM;
 
-	if (m_out) {
-		u64 l_p = (len_ns + QUANTUM - 1) / QUANTUM;
-		u64 m;
-
-		if (l_p < 1)
-			l_p = 1;
-		m = t ? (l_p * cap0 + capt - 1) / capt : l_p;
-		if (m >= MAX_CONTRACT_LENGTH)
-			m = MAX_CONTRACT_LENGTH - 1;
-		*m_out = (u32)m;
-	}
 	return ((s64)v << PHI_VALUE_SHIFT) - (s64)(cost * l_q);
 }
 
@@ -654,15 +589,6 @@ claim_hog_cpu(struct task_struct *p, const struct auction_ctx *gdata,
 	return best;
 }
 
-static __always_inline u64
-delta_pow(u32 m)
-{
-	u32 key = (m < MAX_CONTRACT_LENGTH) ? m : (MAX_CONTRACT_LENGTH - 1);
-	u64 *v = bpf_map_lookup_elem(&delta_table, &key);
-	/* Fallback δ^? ≈ 1 if userspace forgot to populate. */
-	return v ? *v : DELTA_SCALE;
-}
-
 /*
  * Credit the last sleep to the budget.  Token bucket capped at budget_max.
  * Mirrors theory §2.4 "Аллокация задаче … допустима, если p_i ≤ B_i^t":
@@ -711,69 +637,16 @@ budget_charge(struct auction_task_ctx *tctx, s64 payment)
 }
 
 /*
- * VCG payment in the single-slot regime (eq:single-unit-payment):
- *
- *   p = φ_j  +  (δ^{m_j} − δ^{m_i}) · \bar W_κ
- *
- * with δ^m and \bar W_κ both in DELTA_SCALE fixed point, so the product is
- * shifted down by 2 · DELTA_SHIFT.  |diff| ≤ 2^20 and \bar W ≤ 2·10^4 · 2^20,
- * so the product stays below 2^55.
- *
- * If the runner-up j is absent, φ_j ≡ 0 and m_j ≡ 0 (so δ^0 = 1), which
- * collapses the payment to the "lonely winner" form
- *   p = (1 − δ^{m_i}) · \bar W_κ.
- * (The single-task fast path in auction_dispatch() does not run the
- * auction, so a lone queued task is not charged it.)
- *
- * Returned as a signed s64.  A negative payment (the externality benefits
- * the rest of the system, e.g. when m_i < m_j) is clamped to zero at the
- * budget check — we never credit budget.
- */
-static __always_inline s64
-vcg_payment(s64 phi_j, u32 m_j, u32 m_i, u64 w_bar_fp)
-{
-	u64 dj = m_j ? delta_pow(m_j) : DELTA_SCALE;   /* δ^0 = 1 */
-	u64 di = delta_pow(m_i);
-	s64 diff = (s64)dj - (s64)di;
-	s64 ext;
-
-	/* (diff · w_bar_fp) >> 2·DELTA_SHIFT, sign-preserving. */
-	if (diff >= 0)
-		ext = (s64)(((u64)diff * w_bar_fp) >> (2 * DELTA_SHIFT));
-	else
-		ext = -(s64)(((u64)(-diff) * w_bar_fp) >> (2 * DELTA_SHIFT));
-
-	return phi_j + ext;
-}
-
-/*
- * Fold the CPU time since exec_at_run into the current burst and into
- * \bar W_κ of the tier the task is running on, and restart the
+ * Fold the CPU time since exec_at_run into the current burst and restart the
  * measurement.  sum_exec_runtime is brought up to date by update_curr_scx()
  * before both callers (ops.stopping, and ops.dispatch for @prev), so this
  * is correct on every dispatch path and across kernel slice refills.
- *
- * \bar W_κ sample = max(φ_κ, 0) · min(ran, QUANTUM) / QUANTUM (fixed
- * point, × DELTA_SCALE), with φ_κ evaluated at the length the task was
- * running with.  A φ < 0 task adds no welfare: the core could have idled
- * instead (free disposal), so \bar W_κ stays ≥ 0 and bounded by the
- * largest φ.
  */
 static __always_inline void
-account_run(struct task_struct *p, struct auction_task_ctx *tctx,
-	    struct auction_runtime *rt, const struct auction_ctx *gdata)
+account_run(struct task_struct *p, struct auction_task_ctx *tctx)
 {
 	u64 exec = p->se.sum_exec_runtime;
 	u64 ran = exec > tctx->exec_at_run ? exec - tctx->exec_at_run : 0;
-	u32 t = tctx->ran_tier < MAX_TIERS ? tctx->ran_tier : MAX_TIERS - 1;
-	s64 phi = phi_on(gdata, tctx->weight_cached ?: 1, task_len_ns(tctx),
-			 t, NULL);
-	u64 frac = ran < QUANTUM ? ran : QUANTUM;
-	u64 phi_realised = phi > 0 ?
-		((u64)phi << DELTA_SHIFT) * frac / QUANTUM : 0;
-
-	rt->w_bar[t] = (rt->w_bar[t] * (W_BAR_EWMA_DEN - 1) + phi_realised) /
-		       W_BAR_EWMA_DEN;
 
 	tctx->burst_ns   += ran;
 	tctx->exec_at_run = exec;
@@ -1045,7 +918,7 @@ BPF_STRUCT_OPS(auction_enqueue, struct task_struct *p, u64 enq_flags)
 {
 	struct auction_ctx      *gdata = get_ctx();
 	struct auction_task_ctx *tctx  = get_task_ctx(p);
-	u32 weight, tiers, nt, best, tier, m, t;
+	u32 weight, tiers, nt, best, tier, t;
 	u64 now, len_ns, slice_ns, dsq_id, vtime;
 	s64 best_phi = 0;
 	bool is_wakeup, from_select;
@@ -1091,7 +964,7 @@ BPF_STRUCT_OPS(auction_enqueue, struct task_struct *p, u64 enq_flags)
 
 		if (!(tiers & (1u << t)))
 			continue;
-		phi = phi_on(gdata, weight, len_ns, t, NULL);
+		phi = phi_on(gdata, weight, len_ns, t);
 		if (best == MAX_TIERS || phi > best_phi) {
 			best = t;
 			best_phi = phi;
@@ -1114,11 +987,8 @@ BPF_STRUCT_OPS(auction_enqueue, struct task_struct *p, u64 enq_flags)
 
 		if (victim >= 0) {
 			u32 v_tier = cpu_tier_clamped((u32)victim, nt);
-			u32 v_m;
 
-			tctx->phi_enq = phi_on(gdata, weight, len_ns, v_tier,
-					       &v_m);
-			tctx->m_enq   = v_m;
+			tctx->phi_enq = phi_on(gdata, weight, len_ns, v_tier);
 			tctx->wake_prev_cpu = -1;
 			stat_inc(STAT_PREEMPT);
 			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | (u64)victim,
@@ -1137,8 +1007,7 @@ BPF_STRUCT_OPS(auction_enqueue, struct task_struct *p, u64 enq_flags)
 	 */
 	if (tctx->budget_max &&
 	    tctx->budget * 100 < tctx->budget_max * starve_floor_pct) {
-		tctx->phi_enq = phi_on(gdata, weight, len_ns, tier, &m);
-		tctx->m_enq   = m;
+		tctx->phi_enq = phi_on(gdata, weight, len_ns, tier);
 		dsq_id   = AUCTION_DSQ_STARVED;
 		slice_ns = AUCTION_SLICE_P;
 		vtime    = now;               /* STARVED is FIFO by exile time */
@@ -1201,8 +1070,7 @@ BPF_STRUCT_OPS(auction_enqueue, struct task_struct *p, u64 enq_flags)
 		}
 	}
 
-	tctx->phi_enq = phi_on(gdata, weight, len_ns, tier, &m);
-	tctx->m_enq   = m;
+	tctx->phi_enq = phi_on(gdata, weight, len_ns, tier);
 	dsq_id   = tier_dsq(tier);
 	slice_ns = tier ? AUCTION_SLICE_E : AUCTION_SLICE_P;
 	vtime    = encode_phi(tctx->phi_enq);
@@ -1274,14 +1142,12 @@ insert:
  * subprogram boundary.
  */
 static __always_inline bool
-auction_try_round(u64 src_dsq, u64 w_bar, s32 cpu)
+auction_try_round(u64 src_dsq, s32 cpu)
 {
 	struct bpf_iter_scx_dsq it;
 	struct task_struct *p_head, *p_top, *p_runner = NULL, *p;
 	struct auction_task_ctx *t_top, *t_runner;
-	s64 phi_runner = 0;
-	s64 payment;
-	u32 m_top = 0, m_runner = 0;
+	s64 payment = 0;
 	bool dispatched = false;
 	bool head_local;
 	u32 i;
@@ -1313,7 +1179,7 @@ auction_try_round(u64 src_dsq, u64 w_bar, s32 cpu)
 	 * Auction math is intentionally skipped here — the task was never a
 	 * legitimate candidate for the current core, so it never competed.
 	 * Routing to an idle peer is pure work conservation and does not
-	 * touch budget or \bar W_κ.
+	 * touch the budget.
 	 */
 	if (!bpf_cpumask_test_cpu((u32)cpu, p_head->cpus_ptr)) {
 		s32 dst = scx_bpf_pick_idle_cpu(p_head->cpus_ptr, 0);
@@ -1364,17 +1230,11 @@ auction_try_round(u64 src_dsq, u64 w_bar, s32 cpu)
 	if (!t_top)
 		goto out;
 
-	m_top = t_top->m_enq;
-
 	if (p_runner) {
 		t_runner = get_task_ctx(p_runner);
-		if (t_runner) {
-			phi_runner = t_runner->phi_enq;
-			m_runner   = t_runner->m_enq;
-		}
+		if (t_runner)
+			payment = t_runner->phi_enq;
 	}
-
-	payment = vcg_payment(phi_runner, m_runner, m_top, w_bar);
 
 	/*
 	 * Budget check (theory §2.4, Proposition 1).
@@ -1659,8 +1519,7 @@ serve_starved_over_hogs(s32 cpu, struct task_struct *prev, u64 self_dsq,
 			u64 llen = live_len(prev, tp);
 
 			if (llen < HOG_LEN_NS ||
-			    phi_on(gdata, prev->scx.weight ?: 1, llen, tier,
-				   NULL) > 0)
+			    phi_on(gdata, prev->scx.weight ?: 1, llen, tier) > 0)
 				return false;
 		}
 	}
@@ -1698,13 +1557,12 @@ serve_starved_over_hogs(s32 cpu, struct task_struct *prev, u64 self_dsq,
  * actually kept (otherwise ops.stopping does it).
  */
 static __always_inline bool
-keep_prev(struct task_struct *prev, s32 cpu, u64 dsq_id, u32 tier, u64 w_bar,
-	  struct auction_runtime *rt, const struct auction_ctx *gdata)
+keep_prev(struct task_struct *prev, s32 cpu, u64 dsq_id, u32 tier,
+	  const struct auction_ctx *gdata)
 {
 	struct auction_task_ctx *tp, *th;
 	struct task_struct *head = NULL, *p;
-	s64 phi_prev, phi_head = 0, payment;
-	u32 m_prev, m_head = 0;
+	s64 phi_prev, payment;
 	u64 exec, burst;
 	u32 seen = 0;
 
@@ -1738,25 +1596,19 @@ keep_prev(struct task_struct *prev, s32 cpu, u64 dsq_id, u32 tier, u64 w_bar,
 		burst += exec - tp->exec_at_run;
 
 	phi_prev = phi_on(gdata, prev->scx.weight ?: 1, len_with_burst(tp, burst),
-			  tier, &m_prev);
+			  tier);
 	if (encode_phi(phi_prev) >= head->scx.dsq_vtime)
 		return false;
 
 	th = get_task_ctx(head);
-	if (th) {
-		phi_head = th->phi_enq;
-		m_head   = th->m_enq;
-	}
-
-	payment = vcg_payment(phi_head, m_head, m_prev, w_bar);
+	payment = th ? th->phi_enq : 0;
 	if (payment > 0 && (u64)payment > tp->budget)
 		return false;
 
 	if (tp->on_cpu)
-		account_run(prev, tp, rt, gdata);
+		account_run(prev, tp);
 	budget_charge(tp, payment);
 	tp->phi_enq = phi_prev;
-	tp->m_enq   = m_prev;
 	prev->scx.slice = tier ? AUCTION_SLICE_E : AUCTION_SLICE_P;
 	return true;
 }
@@ -1764,20 +1616,18 @@ keep_prev(struct task_struct *prev, s32 cpu, u64 dsq_id, u32 tier, u64 w_bar,
 void
 BPF_STRUCT_OPS(auction_dispatch, s32 cpu, struct task_struct *prev)
 {
-	struct auction_runtime *rt = get_rt();
 	struct auction_ctx *gdata = get_ctx();
 	struct cpu_ctx *cc;
 	u32 nt, tier, d;
-	u64 self_dsq, w_bar_self, now;
+	u64 self_dsq, now;
 	int attempt;
 
-	if (!rt || !gdata)
+	if (!gdata)
 		return;
 
 	nt         = nr_tiers_of(gdata);
 	tier       = cpu_tier_clamped((u32)cpu, nt);
 	self_dsq   = tier_dsq(tier);
-	w_bar_self = rt->w_bar[tier < MAX_TIERS ? tier : 0];
 
 	if (prev && (prev->scx.flags & SCX_TASK_QUEUED)) {
 		struct auction_task_ctx *tp = get_task_ctx(prev);
@@ -1821,7 +1671,7 @@ BPF_STRUCT_OPS(auction_dispatch, s32 cpu, struct task_struct *prev)
 	}
 
 	/* Phase 0b — the incumbent defends its core against the queue head. */
-	if (keep_prev(prev, cpu, self_dsq, tier, w_bar_self, rt, gdata)) {
+	if (keep_prev(prev, cpu, self_dsq, tier, gdata)) {
 		stat_inc(STAT_KEEP_PREV);
 		return;
 	}
@@ -1845,7 +1695,7 @@ BPF_STRUCT_OPS(auction_dispatch, s32 cpu, struct task_struct *prev)
 			bpf_for(attempt, 0, DISPATCH_AUCTION_TRIES) {
 				if (!scx_bpf_dsq_nr_queued(self_dsq))
 					break;
-				if (auction_try_round(self_dsq, w_bar_self, cpu))
+				if (auction_try_round(self_dsq, cpu))
 					return;
 			}
 			/*
@@ -1863,10 +1713,7 @@ BPF_STRUCT_OPS(auction_dispatch, s32 cpu, struct task_struct *prev)
 	/*
 	 * Phase 2 — cross-tier steal (theory §2.4 work-conservation: an
 	 * unused quantum is lost forever), nearest tier first, faster before
-	 * slower.  Use the plain FIFO drain on the foreign DSQ — the auction
-	 * was already evaluated when those tasks were enqueued for THAT tier,
-	 * so re-running VCG with the wrong \bar W_κ would introduce noise.
-	 * move_to_local skips tasks incompatible with the calling CPU's
+	 * slower.  move_to_local skips tasks incompatible with the calling CPU's
 	 * affinity automatically.
 	 */
 	bpf_for(d, 1, nt) {
@@ -1988,11 +1835,10 @@ BPF_STRUCT_OPS(auction_tick, struct task_struct *p)
 	cpu  = scx_bpf_task_cpu(p);
 	tier = cpu_tier_clamped((u32)cpu, nt);
 	if (tctx->burst_ns + ran < revoke_hog_ns &&
-	    phi_on(gdata, tctx->weight_cached ?: 1, tctx->len_est_ns, tier,
-		   NULL) > 0)
+	    phi_on(gdata, tctx->weight_cached ?: 1, tctx->len_est_ns, tier) > 0)
 		return;
 	phi  = phi_on(gdata, tctx->weight_cached ?: 1,
-		      len_with_burst(tctx, tctx->burst_ns + ran), tier, NULL);
+		      len_with_burst(tctx, tctx->burst_ns + ran), tier);
 	if (phi > 0)
 		return;
 
@@ -2039,9 +1885,7 @@ BPF_STRUCT_OPS(auction_running, struct task_struct *p)
 void
 BPF_STRUCT_OPS(auction_stopping, struct task_struct *p, bool runnable)
 {
-	struct auction_ctx      *gdata = get_ctx();
-	struct auction_runtime  *rt    = get_rt();
-	struct auction_task_ctx *tctx  = get_task_ctx(p);
+	struct auction_task_ctx *tctx = get_task_ctx(p);
 
 	set_cpu_hog_at(0);
 
@@ -2055,11 +1899,11 @@ BPF_STRUCT_OPS(auction_stopping, struct task_struct *p, bool runnable)
 			cc->run_at = 0;
 	}
 
-	if (!gdata || !rt || !tctx)
+	if (!tctx)
 		return;
 
 	if (tctx->on_cpu) {
-		account_run(p, tctx, rt, gdata);
+		account_run(p, tctx);
 		tctx->on_cpu = 0;
 	}
 	tctx->ran  = 1;
@@ -2185,7 +2029,6 @@ BPF_STRUCT_OPS(auction_enable, struct task_struct *p)
 	tctx->revoke_claim_ns = 0;
 	tctx->aged           = 0;
 	tctx->phi_enq        = 0;
-	tctx->m_enq          = 0;
 	tctx->enq_at_ns      = 0;
 	tctx->ran_tier       = 0;
 	tctx->on_cpu         = 0;

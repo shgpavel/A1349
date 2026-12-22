@@ -7,15 +7,8 @@
 #ifndef __SCX_A1349_H
 #define __SCX_A1349_H
 
-/*
- * Contract length cap (theory §2.4: L upper-bounds l_i).  Size of the δ^m
- * lookup table populated by userspace.  m ∈ [0, MAX_CONTRACT_LENGTH−1].
- */
+/* Burst length cap L in quanta (theory §2.4: l_i ∈ {1, …, L}). */
 #define MAX_CONTRACT_LENGTH 32u
-
-/* Fixed-point scale for δ^m and \bar W_κ: delta_table[m] = round(δ^m · DELTA_SCALE). */
-#define DELTA_SHIFT         20
-#define DELTA_SCALE         (1ULL << DELTA_SHIFT)
 
 /* Default per-quantum P-core cost c_P. */
 #define COST_P_DEF          1024u
@@ -27,7 +20,6 @@
 #define STARVE_FLOOR_PCT_DEF    10u
 #define STARVED_WAIT_SLICES_DEF 5u
 #define CLUSTER_WAIT_SLICES_DEF 25u
-#define W_BAR_EWMA_DEN_DEF      16u
 #define REVOKE_MIN_US_DEF       1000u
 #define REVOKE_DEF              1u
 #define FD_DISPATCH_DEF         1u
@@ -56,7 +48,6 @@ enum cpuperf_mode {
 /*
  * Userspace-owned configuration (RO from BPF), written by the loader before
  * attach.  Tier 0 is the fastest; tier_cap is the mean capacity of a tier.
- * No estimator state lives here.
  */
 struct auction_ctx {
 	__u32 nr_tiers;

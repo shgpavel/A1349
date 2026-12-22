@@ -7,12 +7,10 @@
  *      into up to MAX_TIERS capacity tiers, tier 0 the fastest.
  *   2. Auto-derive c_κ = c_P · η_κ / η_0 so γ_κ = σ_κ unless the operator
  *      overrides the slowest tier's cost via -e.
- *   3. Precompute δ^m · DELTA_SCALE for m ∈ [0, MAX_CONTRACT_LENGTH) and
- *      ship it to BPF via the delta_table map.  Avoids BPF-side fp math.
- *   4. Periodic topology check.  A change re-attaches the scheduler with
+ *   3. Periodic topology check.  A change re-attaches the scheduler with
  *      fresh maps, as does CPU hotplug (the kernel ejects the scheduler
  *      with a restart request).
- *   5. Notice when the kernel ejects the scheduler (watchdog, runtime
+ *   4. Notice when the kernel ejects the scheduler (watchdog, runtime
  *      error), print the reason and exit non-zero.
  */
 
@@ -25,7 +23,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
-#include <math.h>
 #include <getopt.h>
 
 #include "scx_A1349.h"
@@ -65,29 +62,6 @@ static const char *const stat_names[STAT_NR] = {
 	[STAT_PREEMPT]      = "preempt",
 	[STAT_STARVED_HOG]  = "starved_hog",
 };
-
-/*
- * Populate the δ^m lookup table.  Computed in double precision; written as
- * fixed-point u64 with DELTA_SCALE = 2^20.  The table is RO from BPF.
- */
-static int
-populate_delta_table(struct scx_A1349 *skel, double delta)
-{
-	int fd = bpf_map__fd(skel->maps.delta_table);
-	double cur = 1.0;
-
-	for (__u32 m = 0; m < MAX_CONTRACT_LENGTH; m++) {
-		__u64 fp = (__u64)llround(cur * (double)DELTA_SCALE);
-		__u32 key = m;
-		if (bpf_map_update_elem(fd, &key, &fp, BPF_ANY)) {
-			fprintf(stderr, "delta_table[%u] update failed: %s\n",
-				m, strerror(errno));
-			return -1;
-		}
-		cur *= delta;
-	}
-	return 0;
-}
 
 static __u32
 tier_cost(const struct a1349_topo *t, int k, __u32 cost_p, __u32 cost_e,
@@ -191,22 +165,6 @@ print_stats(struct scx_A1349 *skel, int nr_tiers)
 				sum += vals[c];
 		printf(" %s=%llu", stat_names[i], (unsigned long long)sum);
 	}
-
-	/* \bar W_κ, stored × DELTA_SCALE by the BPF side. */
-	{
-		__u64 w_bar[MAX_TIERS] = {0};
-		__u32 key = 0;
-
-		if (!bpf_map_lookup_elem(bpf_map__fd(skel->maps.runtime_data),
-					 &key, w_bar)) {
-			printf(" w_bar_p=%.2f w_bar_e=%.2f",
-			       (double)w_bar[0] / DELTA_SCALE,
-			       (double)w_bar[1] / DELTA_SCALE);
-			for (int k = 2; k < nr_tiers && k < (int)MAX_TIERS; k++)
-				printf(" w_bar_t%d=%.2f", k,
-				       (double)w_bar[k] / DELTA_SCALE);
-		}
-	}
 	printf("\n");
 	fflush(stdout);
 }
@@ -234,7 +192,6 @@ enum {
 	OPT_STARVE_FLOOR,
 	OPT_STARVED_WAIT,
 	OPT_CLUSTER_WAIT,
-	OPT_WBAR_DEN,
 	OPT_IDLE_PICK,
 	OPT_REVOKE,
 	OPT_REVOKE_MIN_US,
@@ -264,7 +221,6 @@ static const struct option long_opts[] = {
 	{ "starve-floor",  required_argument, NULL, OPT_STARVE_FLOOR },
 	{ "starved-wait",  required_argument, NULL, OPT_STARVED_WAIT },
 	{ "cluster-wait",  required_argument, NULL, OPT_CLUSTER_WAIT },
-	{ "wbar-den",      required_argument, NULL, OPT_WBAR_DEN },
 	{ "idle-pick",     required_argument, NULL, OPT_IDLE_PICK },
 	{ "revoke",        required_argument, NULL, OPT_REVOKE },
 	{ "revoke-min-us", required_argument, NULL, OPT_REVOKE_MIN_US },
@@ -296,7 +252,6 @@ struct knobs {
 	__u32 starve_floor_pct;
 	__u32 starved_wait_slices;
 	__u32 cluster_wait_slices;
-	__u32 w_bar_ewma_den;
 	__u32 idle_pick;
 	__u32 revoke;
 	__u32 revoke_min_us;
@@ -336,7 +291,6 @@ apply_knobs(struct scx_A1349 *skel, const struct knobs *k, __u32 idle_pick)
 	skel->rodata->starve_floor_pct    = k->starve_floor_pct;
 	skel->rodata->starved_wait_slices = k->starved_wait_slices;
 	skel->rodata->cluster_wait_slices = k->cluster_wait_slices;
-	skel->rodata->w_bar_ewma_den      = k->w_bar_ewma_den;
 	skel->rodata->idle_pick           = idle_pick;
 	skel->rodata->revoke_neg          = k->revoke != 0;
 	skel->rodata->revoke_min_ns       = (__u64)k->revoke_min_us * 1000;
@@ -357,12 +311,11 @@ static void
 usage(const char *prog)
 {
 	fprintf(stderr,
-		"Usage: %s [-p COST_P] [-e COST_E] [-d DELTA] [-v] [-h] [OPTIONS]\n"
+		"Usage: %s [-p COST_P] [-e COST_E] [-v] [-h] [OPTIONS]\n"
 		"\n"
 		"  -p COST_P   per-quantum cost on tier 0 (default %u)\n"
 		"  -e COST_E   per-quantum cost on the slowest tier (default:\n"
 		"              auto-derive cost_p * cap_k / cap_0 to keep γ = σ)\n"
-		"  -d DELTA    MDP discount factor δ ∈ (0,1) (default 0.98)\n"
 		"  -v          print event counters every 5 s (always on exit)\n"
 		"\n"
 		"  --slice-us N       tier-0 dispatch slice, µs (default %u)\n"
@@ -376,7 +329,6 @@ usage(const char *prog)
 		"                     0 disables (default %u)\n"
 		"  --starved-wait N   STARVED head wait bound, quanta (default %u)\n"
 		"  --cluster-wait N   tier DSQ wait bound, quanta (default %u)\n"
-		"  --wbar-den N       \\bar W EWMA denominator (default %u)\n"
 		"  --idle-pick MODE   wake-up CPU pick: pscan = lowest idle CPU of\n"
 		"                     the fastest tiers, core = idle core by tier,\n"
 		"                     SMT/wake-affine aware (default: core, or\n"
@@ -422,17 +374,15 @@ usage(const char *prog)
 		"\n"
 		"Pure VCG auction scheduler for heterogeneous CPUs (A1349 s4+).\n"
 		"No virtual time / no EEVDF — tasks ranked by φ_κ = v − c_κ · l\n"
-		"and paid the single-slot VCG payment\n"
-		"  p = φ(j) + (δ^{m_j} − δ^{m_i}) · \\bar W_κ\n"
-		"computed from a top-1 / top-2 peek of the tier DSQ at\n"
-		"dispatch time.  Tasks that cannot afford the payment fall back\n"
+		"and the winner pays the runner-up's φ, never less than 0.\n"
+		"Tasks that cannot afford the payment fall back\n"
 		"to AUCTION_DSQ_STARVED, which is served oldest-first once its\n"
 		"head has waited long enough or the tiers run dry.\n",
 		basename((char *)prog), COST_P_DEF,
 		SLICE_P_US_DEF, SLICE_E_PCT_DEF, BUDGET_MUL_DEF,
 		REPLENISH_DIV_DEF, STARVE_FLOOR_PCT_DEF,
 		STARVED_WAIT_SLICES_DEF, CLUSTER_WAIT_SLICES_DEF,
-		W_BAR_EWMA_DEN_DEF, "", REVOKE_DEF, REVOKE_MIN_US_DEF,
+		"", REVOKE_DEF, REVOKE_MIN_US_DEF,
 		FD_DISPATCH_DEF, TIE_K_DEF, NEUTRAL_PRIOR_DEF, SYNC_LOCAL_DEF,
 		SYNC_WAIT_US_DEF, WAKE_PREEMPT_DEF, STARVED_BYPASS_DEF,
 		HOG_SLICES_DEF, HOG_MIN_RUN_US_DEF, "max", MAX_TIERS, MAX_TIERS);
@@ -486,8 +436,6 @@ main(int argc, char **argv)
 	bool               topo_only = false;
 	bool               topo_changed;
 	__u32              idle_pick;
-	double             delta = 0.98;
-	char              *end;
 	char               err[256];
 	unsigned int       refresh_tick;
 	__u64              ecode;
@@ -508,7 +456,6 @@ main(int argc, char **argv)
 		.starve_floor_pct    = STARVE_FLOOR_PCT_DEF,
 		.starved_wait_slices = STARVED_WAIT_SLICES_DEF,
 		.cluster_wait_slices = CLUSTER_WAIT_SLICES_DEF,
-		.w_bar_ewma_den      = W_BAR_EWMA_DEN_DEF,
 		.idle_pick           = IDLE_PICK_AUTO,
 		.revoke              = REVOKE_DEF,
 		.revoke_min_us       = REVOKE_MIN_US_DEF,
@@ -528,7 +475,7 @@ main(int argc, char **argv)
 	signal(SIGINT,  sigint_handler);
 	signal(SIGTERM, sigint_handler);
 
-	while ((opt = getopt_long(argc, argv, "p:e:d:vh", long_opts,
+	while ((opt = getopt_long(argc, argv, "p:e:vh", long_opts,
 				  NULL)) != -1) {
 		switch (opt) {
 		case OPT_SLICE_US:      kp = &k.slice_us;            goto knob;
@@ -552,7 +499,6 @@ main(int argc, char **argv)
 		case OPT_HOG_SLICES:    kp = &k.hog_slices;          goto knob;
 		case OPT_HOG_MIN_RUN_US: kp = &k.hog_min_run_us;     goto knob;
 		case OPT_TIER_GAP:      kp = &topts.tier_gap_pct;    goto knob;
-		case OPT_MAX_TIERS:     kp = &topts.max_tiers;       goto knob;
 		case OPT_IDLE_PICK:
 			if (!parse_mode(optarg, idle_pick_names, 2, &k.idle_pick)) {
 				fprintf(stderr, "Error: bad --idle-pick '%s'.\n",
@@ -573,7 +519,7 @@ main(int argc, char **argv)
 		case OPT_TOPOLOGY:
 			topo_only = true;
 			break;
-		case OPT_WBAR_DEN:      kp = &k.w_bar_ewma_den;
+		case OPT_MAX_TIERS:     kp = &topts.max_tiers;
 		knob:
 			if (!parse_u32(optarg, kp)) {
 				fprintf(stderr, "Error: bad value '%s'.\n", optarg);
@@ -593,14 +539,6 @@ main(int argc, char **argv)
 			}
 			cost_e_user = true;
 			break;
-		case 'd':
-			errno = 0;
-			delta = strtod(optarg, &end);
-			if (errno || end == optarg || *end) {
-				fprintf(stderr, "Error: bad -d value '%s'.\n", optarg);
-				return 1;
-			}
-			break;
 		case 'v':
 			verbose = true;
 			break;
@@ -619,18 +557,12 @@ main(int argc, char **argv)
 		fprintf(stderr, "Error: cost_p must be > 0.\n");
 		return 1;
 	}
-	if (!(delta > 0.0 && delta < 1.0)) {
-		fprintf(stderr,
-			"Error: delta must satisfy 0 < δ < 1 "
-			"(got %.6f).\n", delta);
-		return 1;
-	}
 	if (k.slice_us < 100 || k.slice_us > 500000 ||
 	    k.quantum_us < 100 || k.quantum_us > 500000 ||
 	    !k.slice_e_pct || k.slice_e_pct > 1000 ||
 	    !k.budget_mul || !k.replenish_div || k.starve_floor_pct > 100 ||
 	    !k.starved_wait_slices || !k.cluster_wait_slices ||
-	    !k.w_bar_ewma_den || k.revoke > 1 || k.fd_dispatch > 1 ||
+	    k.revoke > 1 || k.fd_dispatch > 1 ||
 	    k.neutral_prior > 1 || k.tie_k > 7 || k.sync_local > 1 ||
 	    !k.sync_wait_us || k.sync_wait_us > 500000 ||
 	    !k.revoke_min_us || k.revoke_hog_us > 10000000 ||
@@ -684,12 +616,11 @@ restart:
 	SCX_OPS_LOAD(skel, auction_ops, scx_A1349, uei);
 
 	/*
-	 * Order matters: delta_table and topology data must be in place
-	 * before attach so that auction_init() observes consistent config
-	 * the moment the struct_ops becomes active.
+	 * Order matters: the topology data must be in place before attach so
+	 * that auction_init() observes consistent config the moment the
+	 * struct_ops becomes active.
 	 */
-	if (populate_delta_table(skel, delta) ||
-	    apply_topology(skel, &topo, cost_p, cost_e, cost_e_user)) {
+	if (apply_topology(skel, &topo, cost_p, cost_e, cost_e_user)) {
 		fprintf(stderr, "Error: map update failed: %s\n",
 			strerror(errno));
 		scx_A1349__destroy(skel);
@@ -697,19 +628,16 @@ restart:
 	}
 	print_topology(&topo, cost_p, cost_e, cost_e_user);
 
-	printf("scx_A1349: delta=%.4f (table[1]=%.6f, table[%u]=%.6f)\n",
-	       delta, pow(delta, 1.0), MAX_CONTRACT_LENGTH - 1,
-	       pow(delta, (double)(MAX_CONTRACT_LENGTH - 1)));
 	printf("scx_A1349: slice_us=%u slice_e_pct=%u quantum_us=%u "
 	       "budget_mul=%u replenish_div=%u starve_floor=%u%% "
-	       "starved_wait=%u cluster_wait=%u wbar_den=%u idle_pick=%s "
+	       "starved_wait=%u cluster_wait=%u idle_pick=%s "
 	       "revoke=%u revoke_min_us=%u revoke_hog_us=%u fd_dispatch=%u "
 	       "tie_k=%u neutral_prior=%u sync_local=%u sync_wait_us=%u "
 	       "wake_preempt=%u starved_bypass=%u hog_slices=%u "
 	       "hog_min_run_us=%u cpuperf=%s\n",
 	       k.slice_us, k.slice_e_pct, k.quantum_us, k.budget_mul,
 	       k.replenish_div, k.starve_floor_pct, k.starved_wait_slices,
-	       k.cluster_wait_slices, k.w_bar_ewma_den,
+	       k.cluster_wait_slices,
 	       idle_pick_names[idle_pick], k.revoke, k.revoke_min_us,
 	       k.revoke_hog_us, k.fd_dispatch, k.tie_k, k.neutral_prior,
 	       k.sync_local, k.sync_wait_us, k.wake_preempt, k.starved_bypass,
