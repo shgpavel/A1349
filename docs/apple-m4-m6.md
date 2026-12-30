@@ -32,7 +32,7 @@ The newsahi kernel (`linux/newsahi.config` on top of arm64 defconfig) has `BPF_S
 | P/E detection | `cpu_capacity`, then Intel CPPC (gated on `cpu_atom`) | `topology.c`: `cpu_capacity` → Intel CPPC → device-tree `compatible` groups → uniform, plus a `--cpu-cap` override |
 | Tiers | 2 (P/E) | Up to 4, split at `--tier-gap-pct` (90 %), capped by `--max-tiers` |
 | CPU order | Idle scan over ids 0..63 testing "is P" | Tier-ordered rank list from the loader (fastest tier first, CPU id within a tier), scans bounded by `nr_cpu_ids` |
-| Frequency | Kernel default `SCX_CPUPERF_ONE`: schedutil pins every cluster at max while A1349 is attached | `--cpuperf util` sets each CPU's cpuperf target at the tick from its busy fraction over the last ≥ 5 ms window (≥ 75 % busy → max). The default stays `max` |
+| Frequency | Kernel default `SCX_CPUPERF_ONE`: schedutil pins every cluster at max while A1349 is attached | `--cpuperf-util 1` sets each CPU's cpuperf target at the tick from its busy fraction over the last ≥ 5 ms window (≥ 75 % busy → max). Off by default |
 | Build | x86 only, tracked `vmlinux.h` symlink rewritten every build | `TARGET_ARCH` from `uname -m`; per-build `vmlinux.h` from `VMLINUX_H=`, else `/lib/modules/$(uname -r)/build/vmlinux.h`, else `bpftool btf dump` of `/sys/kernel/btf/vmlinux`; `make arm64-check` |
 | Harness power | Intel RAPL only | Falls back to hwmon power (`macsmc_hwmon` "Total System Power"), integrated over time |
 | Run provenance | – | `meta.json` records kernel, cmdline, DT compatible, core types, cpufreq policy, git rev, scheduler sha256 and flags |
@@ -57,9 +57,9 @@ Groups that cannot be ordered at all are treated as uniform.
 ```
 $ A1349_SYSFS_ROOT=impl/scx_A1349/tests/topology/fixtures/m4_t8132 \
     impl/scx_A1349/build/scheds/c/scx_A1349 --topology
-scx_A1349: max_cap=1024 min_cap=489 sigma=2.094 cost_p=1024 cost_e=489 p_cores=4 e_cores=6 (heterogeneous, dt-compatible)
-scx_A1349: tier0 cap=1024 cost=1024 cpus=4
-scx_A1349: tier1 cap=489 cost=489 cpus=6
+scx_A1349: heterogeneous, dt-compatible
+scx_A1349: tier0 cap=1024 cpus=4
+scx_A1349: tier1 cap=489 cpus=6
 topology: source=dt-compatible online=0-9 (10) smt=off tiers=2 llcs=2
   tier0: cpus=6-9 n=4 cap=1024 sigma=1.000
   tier1: cpus=0-5 n=6 cap=489 sigma=2.094
@@ -82,28 +82,23 @@ The test suite (`make -C impl/scx_A1349 test-topology`: 13,735 checks, plus a ch
 
 With `--max-tiers 2` every fixture splits exactly as the old `cap ≥ 0.9 · max` rule did. Wherever the old loader could read capacities (`cpu_capacity`, CPPC, uniform), they are identical.
 
-## The N-tier model
+## Tiers in the model
 
-The model's κ ∈ {P, E} becomes κ ∈ {0, …, T−1}, T ≤ 4, with tier 0 the fastest and η_κ the mean capacity of tier κ. With T = 2 the formulas reduce to the previous ones, exactly when each tier has a single capacity, as on the 265K and the i7:
+Since v3 ([model](model-v3.md)) the queues no longer belong to tiers, so any number of tiers T ≤ 4 needs no extra rules. A tier matters in three places:
 
-```math
-\varphi_\kappa = 2w\,\frac{\eta_\kappa}{\eta_0} - c_\kappa\, l_q,\qquad c_\kappa = c_0\,\frac{\eta_\kappa}{\eta_0},\qquad m_\kappa(l) = \Big\lceil l\,\frac{\eta_0}{\eta_\kappa}\Big\rceil
-```
+- **Work and time:** burst lengths are kept in tier-0 time, `work = time · η_κ/η_0`. A slice is the same work on every tier, so it lasts η_0/η_κ times longer on a slower one.
+- **Idle placement:** a wake-up tries each tier in turn, fastest first: a whole idle core, then any idle CPU of that tier.
+- **Preemption:** a short wake-up that finds no idle CPU takes a hog's CPU on the fastest tier that has one.
 
-Each tier has its own auction DSQ, its own \bar W_κ and its own VCG single-slot payment.
-
-- **Routing:** κ* = argmax_κ φ_κ over the tiers the task may run on, with ties going to the faster tier. With the auto-derived costs, φ_κ ≈ (η_κ/η_0)·φ_0, so routing is a sign test: φ > 0 goes to tier 0, φ < 0 to the slowest tier, and an exact 0 ties and stays on tier 0.
-- **Middle tiers:** they get work through three paths:
-  - **spill:** when the chosen tier has at least as many queued tasks as CPUs, a tier that is not the slowest (in practice tier 0) overflows into the first slower tier with relative headroom. With three or more tiers the slowest tier overflows up into the nearest middle tier with headroom, never into tier 0;
-  - **idle placement:** wake-ups scan every tier but the slowest, fastest first;
-  - **steal:** nearest tier first, faster before slower.
-- **M6:** the 2 super cores carry φ > 0 work, the 4 performance cores take its overflow, and the 6 efficiency cores carry φ < 0 work. `--max-tiers 2` falls back to an S | P+E split.
+On an M6 the 2 super cores therefore fill first, then the 4 performance cores, then the 6 efficiency cores.
 
 ## Interactivity at HZ=250
 
-The revocation of φ ≤ 0 incumbents (`--revoke`, on by default; see the [265K case study](case-study-core-ultra-7-265k.md)) acts at the scheduler tick. At newsahi's `HZ=250`, a waking interactive task can wait up to one 4 ms tick behind a CPU hog, or two if no hog it could displace has run `--revoke-min-us` (1 ms) by the first. At `HZ=1000` the 265K harness rounds measured a p99 of 0.71 ms. Neither bound was measured on Apple hardware. The config fragment switches to `HZ_1000`.
+A hog is marked, and its slice is ended for a waiting short task, at the scheduler tick: every 4 ms at newsahi's `HZ=250`, every 1 ms at `HZ=1000`. A waking short task does not wait for the tick, it preempts a marked hog at once. The config fragment switches to `HZ_1000`.
 
-## Validation done on the 265K
+## Validation done on the 265K (before v3)
+
+These runs used v1, with its flags and counters. v3 has not been run on the 265K.
 
 Emulation is a logic test only. The cores are Arrow Lake, the cache topology differs, and σ is imposed with `--cpu-cap`.
 
@@ -132,7 +127,7 @@ The final tree's arm64 BPF object builds against the scx tree's arm64 `vmlinux.h
 ## Open items
 
 - Measure the real `cpu_capacity` ratio on M4 (for example single-thread loops pinned to cpu0 and cpu6) and either add `capacity-dmips-mhz` to the newsahi DT or replace the estimate in `topology.c`.
-- Once newsahi has cpufreq for T8132, compare `--cpuperf util` and `max` against EEVDF under schedutil.
+- Once newsahi has cpufreq for T8132, compare `--cpuperf-util 1` and `0` against EEVDF under schedutil.
 - A sweep on Apple hardware. The knob defaults were tuned on Intel (σ 1.28-1.77); Apple's σ is about 2.1.
-- M4 Pro and Max have two P clusters behind one tier DSQ. Steal and spill do not prefer the same cluster yet.
+- M4 Pro and Max have two P clusters in one tier. Idle placement does not prefer the previous cluster yet.
 - M6: no Linux, no device tree, no clocks. The three-tier path is tested only on synthetic and emulated layouts.
