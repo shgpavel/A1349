@@ -53,9 +53,7 @@ METRICS = [
     ("schbench_request_p99_0_usec", -1),
     ("schbench_wakeup_p99_0_usec", -1),
 ]
-COUNTERS = ("enq_p", "enq_e", "enq_t2", "enq_t3", "enq_starved", "spill",
-            "steal", "exile", "keep_prev", "starved_aged", "starved_idle",
-            "demote", "revoke", "fd_serve", "sync_handoff", "tie_local")
+COUNTERS = ("handoff", "idle", "preempt", "short", "long", "turn", "keep", "revoke")
 STAT_RE = re.compile(r"(\w+)=([\d.]+)")
 W_BAR = "w_bar_"  # w_bar_p, w_bar_e, w_bar_t2 (3 tiers), ...
 
