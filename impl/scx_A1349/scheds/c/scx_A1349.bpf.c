@@ -1,35 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0
- *
- * scx_A1349 — Pure VCG Auction Scheduler for Heterogeneous CPUs (A1349).
- *
- * Direct mapping of the A1349 mathematical model (theory §2.4) onto sched_ext.
- * Unlike the legacy hybrid s4 implementation, this contains NO virtual time
- * machinery (V(t), ve, vd, lag).  Tasks are ordered inside per-tier DSQs
- * by their bid
- *
- *   e = min(φ_κ, B − cost)
- *
- * and the winner of a contested round pays the runner-up's bid, never less than
- * 0, on top of c_κ per quantum of CPU time it uses.  A bid below 0 cannot win
- * (the core could idle instead); such tasks fill cores nobody bids for and are
- * ranked by φ.  A round commits the core for one slice, the same for every
- * bidder, so the model's continuation value \bar W_κ cancels out
- * (theory/lean, V2/Mechanism.lean).
- *
- * where:
- *   φ_κ(θ_i)  effective value of task i on tier κ ∈ {0 … T−1} (tier 0 = P,
- *             the fastest; T = 2 is the P/E case), as coded:
- *               φ_κ = 2·v_i · η_κ/η_0 − c_κ · l_q
- *             (theory eq:phi uses the unscaled v_i on both clusters and
- *             charges ⌈l_i · σ⌉ quanta on E; see phi_on())
- *   l_q         task length in quanta, from the CPU burst estimate
- *   j           runner-up task in the same tier queue
- *
- * A winner can always pay, so there is no exile.  AUCTION_DSQ_AGED holds the
- * tasks that have waited CLUSTER_MAX_WAIT_NS in a tier DSQ, oldest first; it
- * bounds every wait (V2/Liveness.lean).
- */
-
+/* SPDX-License-Identifier: GPL-2.0 */
 #include <scx/common.bpf.h>
 #include "scx_A1349.h"
 
@@ -37,145 +6,84 @@ char _license[] SEC("license") = "GPL";
 
 UEI_DEFINE(uei);
 
-/* ── tuneables ───────────────────────────────────────────────────────────── */
+#define MSEC		1000000ULL
+#define NICE0_WEIGHT	100ULL
 
-#define CAPACITY_SCALE      1024u
+#define SHORT_DSQ	0ULL
+#define LONG_DSQ	1ULL
+#define CPU_DSQ(cpu)	(2 + (u64)(cpu))
 
-/* Fallback per-quantum cost c_0 if userspace left it unset. */
-#define C_P_DEF             COST_P_DEF
+#define QUANTUM		(slice_ns / 2)
+#define TRIAL_SLICE	(slice_ns / 4)
+#define HOG_LEN		(2 * slice_ns)
+#define TURN_PERIOD	(2 * slice_ns)
+#define TURN_RUN	(slice_ns / 4)
+#define FRESH		(slice_ns * 3 / 2)
 
-/*
- * φ value-term scale shift: v_i = p->scx.weight << PHI_VALUE_SHIFT.
- *
- * p->scx.weight is on the cgroup scale (nice 0 = 100, range 1..10000), not
- * the 1024-based CFS scale.  With the default c_P = 1024 a nice-0 task
- * therefore has φ_P = 200 − 1024 · l_q: positive only while l_q = 0
- * (burst < QUANTUM/2), negative for anything longer.
- */
-#define PHI_VALUE_SHIFT     1u
+#define TINY		(1 * MSEC)
+#define MIN_RUN		(MSEC / 2)
+#define WAKER_SLICE	(1 * MSEC)
+#define CLAIM_PERIOD	(2 * MSEC)
+#define PERF_PERIOD	(5 * MSEC)
+#define BURST_MAX	(1000 * MSEC)
+#define CHARGE_MAX	(2000 * MSEC)
 
+#define NO_KEY		(~0ULL >> 1)
+#define SCAN_MAX	8u
 
-/*
- * Budget token bucket (theory §2.4 budget mechanism).
- *   B_i^max     = w_i · BUDGET_MUL
- *   replenish   = min(sleep_ns, REPLENISH_IDLE_CAP) · w_i / REPLENISH_DIV
- *   charge      = c_κ · ran / QUANTUM, plus the price of every contested win
- *
- * Stored in units of 2^-BUDGET_SHIFT, or short sleeps and runs round to 0.
- *
- * Only sleep earns credit: time spent running or waiting in a queue does
- * not.  Credited once per wake-up.
- */
-const volatile u64 budget_mul       = BUDGET_MUL_DEF;
-const volatile u64 replenish_div    = REPLENISH_DIV_DEF;
+const volatile u64  slice_ns     = 20 * MSEC;
+const volatile u64  kappa        = 5;
+const volatile bool cpuperf_util = false;
 
-#define BUDGET_MUL          budget_mul
-#define REPLENISH_DIV       replenish_div
-#define REPLENISH_IDLE_CAP  1000000000ULL
+const volatile u32 nr_tiers = 1;
+const volatile u32 nr_ranked;
+const volatile u32 tier_speed[MAX_TIERS] = { SPEED_ONE, SPEED_ONE, SPEED_ONE, SPEED_ONE };
+const volatile u8  cpu_tiers[MAX_CPUS];
+const volatile u32 cpu_rank[MAX_CPUS];
 
-/*
- * Tier-conditioned slice grants (same dual-slice rationale as s4).
- *   SLICE_P  20 ms on tier 0.
- *   SLICE_E  1.5× larger on every slower tier, amortises preempt overhead.
- *
- * The φ length quantum is quantum_ns, by default equal to SLICE_P.  The
- * two are separate so that the dispatch slice can be swept without
- * re-ranking tasks or moving the wait bounds below.
- */
-const volatile u64 slice_p_ns  = SLICE_P_US_DEF * 1000ULL;
-const volatile u32 slice_e_pct = SLICE_E_PCT_DEF;
-const volatile u64 quantum_ns  = SLICE_P_US_DEF * 1000ULL;
-
-#define AUCTION_SLICE_P     slice_p_ns
-#define AUCTION_SLICE_E     (slice_p_ns * slice_e_pct / 100)
-#define QUANTUM             quantum_ns
-
-/*
- * φ encoding for the kernel DSQ (which sorts by ascending u64 vtime).
- *
- *   key = PHI_BIAS − φ           if φ ≥ 0   (smaller key ⇒ higher priority)
- *   key = PHI_BIAS + |φ|         if φ < 0
- *
- * PHI_BIAS = 1<<62 keeps the result inside u64 for any |φ| ≤ 2^62.  |φ| is
- * bounded by 2 · 10000 + c_P · MAX_CONTRACT_LENGTH, far inside that range.
- */
-#define PHI_BIAS            (1ULL << 62)
-
-/* Burst lengths above L quanta are clamped: l_i ∈ {1, …, L} in the model. */
-#define LEN_CAP_NS          ((u64)MAX_CONTRACT_LENGTH * QUANTUM)
-
-/* DSQ identifiers: one auction DSQ per tier, plus AGED. */
-#define TIER_DSQ_BASE       1ULL
-#define AUCTION_DSQ_AGED    16ULL
-
-#define AGED_PERIOD_NS      (2 * AUCTION_SLICE_E)
-
-/*
- * Bound on how long a task may keep losing the auction in a tier DSQ.
- * Tier DSQs are strict priority and a task whose sleep earns back what it pays
- * can win forever, so budgets alone cannot stop a set of higher bids (or a task
- * stranded in a tier its affinity excludes) from starving a queued task.  Past
- * the bound the task moves to AGED, keyed by its original enqueue time.
- * Tier DSQs are scanned at most once per AGE_SCAN_PERIOD_NS system-wide.
- */
-const volatile u32 cluster_wait_slices = CLUSTER_WAIT_SLICES_DEF;
-
-#define CLUSTER_MAX_WAIT_NS ((u64)cluster_wait_slices * QUANTUM)
-#define AGE_SCAN_PERIOD_NS  QUANTUM
-
-const volatile u32  idle_pick     = IDLE_PICK_PSCAN;
-const volatile bool revoke_neg    = REVOKE_DEF;
-const volatile u64  revoke_min_ns = REVOKE_MIN_US_DEF * 1000ULL;
-const volatile u64  revoke_hog_ns = 2ULL * SLICE_P_US_DEF * 1000ULL;
-const volatile bool fd_dispatch   = FD_DISPATCH_DEF;
-const volatile u32  tie_k         = TIE_K_DEF;
-const volatile bool neutral_prior = NEUTRAL_PRIOR_DEF;
-const volatile u32  cpuperf_mode  = CPUPERF_MAX;
-const volatile bool sync_local    = SYNC_LOCAL_DEF;
-const volatile u64  sync_wait_ns  = SYNC_WAIT_US_DEF * 1000ULL;
-const volatile bool wake_preempt  = WAKE_PREEMPT_DEF;
-const volatile u32  hog_slices    = HOG_SLICES_DEF;
-const volatile u64  hog_min_run_ns = HOG_MIN_RUN_US_DEF * 1000ULL;
-
-#define HOG_LEN_NS          ((u64)hog_slices * QUANTUM)
-
-/* Maximum auction retries per dispatch tick (top, runner, …). */
-#define DISPATCH_AUCTION_TRIES 3
-
-#define SCAN_MAX            8u
-#define CPUPERF_PERIOD_NS   (5ULL * 1000 * 1000)
-
-/* ── maps ────────────────────────────────────────────────────────────────── */
+struct task_ctx {
+	u64 est_ns[2];
+	u64 burst_ns;
+	u64 stint_ns;
+	u64 exec_at;
+	u64 key;
+	u64 claim_at;
+	s32 prev_cpu;
+	u8  phase;
+	u8  queued;
+	u8  slept;
+	u8  yielded;
+};
 
 struct {
-	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, 1);
-	__uint(key_size, sizeof(u32));
-	__uint(value_size, sizeof(struct auction_ctx));
-} global_data SEC(".maps");
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct task_ctx);
+} task_ctxs SEC(".maps");
+
+struct cpu_ctx {
+	u64 turn_at;
+	u64 busy_ns;
+	u64 perf_at;
+	u64 hold;
+} __attribute__((aligned(64)));
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, MAX_CPUS);
-	__uint(key_size, sizeof(u32));
-	__uint(value_size, sizeof(u32));
-} cpu_capacity SEC(".maps");
+	__type(key, u32);
+	__type(value, struct cpu_ctx);
+} cpu_ctxs SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, MAX_CPUS);
-	__uint(key_size, sizeof(u32));
-	__uint(value_size, sizeof(u8));
-} cpu_tier_map SEC(".maps");
+	__type(key, u32);
+	__type(value, u64);
+} claimable_at SEC(".maps");
 
-struct {
-	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, MAX_CPUS);
-	__uint(key_size, sizeof(u32));
-	__uint(value_size, sizeof(u32));
-} cpu_rank SEC(".maps");
-
-struct tier_mask_val {
+struct tier_mask {
 	struct bpf_cpumask __kptr *mask;
 };
 
@@ -183,111 +91,15 @@ struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, MAX_TIERS);
 	__type(key, u32);
-	__type(value, struct tier_mask_val);
+	__type(value, struct tier_mask);
 } tier_masks SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
 	__uint(max_entries, STAT_NR);
-	__uint(key_size, sizeof(u32));
-	__uint(value_size, sizeof(u64));
-} stats SEC(".maps");
-
-struct cpu_ctx {
-	u64 aged_at;
-	u64 run_at;
-	u64 busy_ns;
-	u64 prev_busy;
-	u64 last_eval;
-};
-
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
 	__type(key, u32);
-	__type(value, struct cpu_ctx);
-} cpu_ctxs SEC(".maps");
-
-/*
- * Per-CPU: bpf_ktime at which the task running there is a preemptible hog
- * (burst/EWMA past hog_len_threshold() and run time past hog_min_run_ns).
- * 0 = idle, never becomes a hog, protected AGED slice, or already claimed.
- * Written by the owning CPU in ops.running / ops.stopping; claimed remotely
- * (CAS to 0) by wake_preempt.
- */
-struct {
-	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, MAX_CPUS);
-	__uint(key_size, sizeof(u32));
-	__uint(value_size, sizeof(u64));
-} cpu_hog_at SEC(".maps");
-
-/*
- * Per-task auction state.
- *
- *   budget         remaining B_i^t (theory §2.4), × 2^BUDGET_SHIFT
- *   sleep_start_ns bpf_ktime when the task last blocked; 0 once the sleep
- *                  has been credited to the budget
- *   exec_at_run    p->se.sum_exec_runtime when the current run was last
- *                  accounted (ops.running, or a keep_prev() extension)
- *   burst_ns       CPU time consumed since the task last woke up
- *   len_est_ns     EWMA of completed bursts (wake-up → sleep) — proxy for l_i
- *   enq_at_ns      bpf_ktime of the last insert into a tier DSQ
- *   weight_cached  stale-safe copy of p->scx.weight
- *   wake_prev_cpu  prev_cpu captured in select_cpu (cache-warm hint)
- *   wake_hint      CPU the task is expected to run on next: the waker's
- *                  CPU for a WAKE_SYNC wake-up, else where it last ran
- *   ran_tier       tier of the CPU the current/last run is on
- *   on_cpu         1 between ops.running and ops.stopping
- *   ran            1 once the task has stopped at least once
- *   yielded        1 after sched_yield() until the task next runs
- *   aged           1 while running on a protected AGED slice; not revocable
- *   revoke_claim_ns  bpf_ktime of the last revocation made on behalf of
- *                  this queued task, so one bid ends one incumbent's slice
- */
-struct auction_task_ctx {
-	u64 budget;
-	u64 sleep_start_ns;
-	u64 exec_at_run;
-	u64 burst_ns;
-	u64 len_est_ns;
-	u64 enq_at_ns;
-	u32 weight_cached;
-	s32 wake_prev_cpu;
-	s32 wake_hint;
-	u64 revoke_claim_ns;
-	u8  ran_tier;
-	u8  on_cpu;
-	u8  ran;
-	u8  yielded;
-	u8  aged;
-};
-
-struct {
-	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
-	__uint(map_flags, BPF_F_NO_PREALLOC);
-	__type(key, int);
-	__type(value, struct auction_task_ctx);
-} task_ctx_map SEC(".maps");
-
-/* bpf_ktime of the last tier DSQ age scan (see CLUSTER_MAX_WAIT_NS). */
-static u64 age_scan_last;
-
-/* ── helpers ─────────────────────────────────────────────────────────────── */
-
-static __always_inline struct auction_ctx *
-get_ctx(void)
-{
-	u32 key = 0;
-	return bpf_map_lookup_elem(&global_data, &key);
-}
-
-/* Task storage is allocated in ops.init_task; hot paths only look it up. */
-static __always_inline struct auction_task_ctx *
-get_task_ctx(struct task_struct *p)
-{
-	return bpf_task_storage_get(&task_ctx_map, p, 0, 0);
-}
+	__type(value, u64);
+} stats SEC(".maps");
 
 static __always_inline void
 stat_inc(u32 idx)
@@ -298,1570 +110,525 @@ stat_inc(u32 idx)
 		(*cnt)++;
 }
 
-static __always_inline u32
-nr_cpu_bound(void)
+static __always_inline struct task_ctx *
+task_ctx(struct task_struct *p)
 {
-	u32 n = scx_bpf_nr_cpu_ids();
+	return bpf_task_storage_get(&task_ctxs, p, 0, 0);
+}
 
-	return n < MAX_CPUS ? n : MAX_CPUS;
+static __always_inline struct cpu_ctx *
+cpu_ctx(u32 cpu)
+{
+	return bpf_map_lookup_elem(&cpu_ctxs, &cpu);
+}
+
+static __always_inline u64 *
+claim_slot(u32 cpu)
+{
+	return bpf_map_lookup_elem(&claimable_at, &cpu);
 }
 
 static __always_inline u32
-nr_tiers_of(const struct auction_ctx *gdata)
+tier_of(u32 cpu)
 {
-	u32 n = gdata ? gdata->nr_tiers : 1;
-
-	if (n < 1)
-		return 1;
-	return n < MAX_TIERS ? n : MAX_TIERS;
+	barrier_var(cpu);
+	return cpu_tiers[cpu & (MAX_CPUS - 1)] & (MAX_TIERS - 1);
 }
 
 static __always_inline u64
-tier_dsq(u32 tier)
+to_work(u64 ns, u32 cpu)
 {
-	return TIER_DSQ_BASE + tier;
+	return ns * tier_speed[tier_of(cpu)] / SPEED_ONE;
 }
 
-/*
- * True for CPUs the loader classified: it only writes cpu_capacity for CPUs
- * online at attach (hotplug restarts the scheduler with fresh maps), so a
- * zero entry is an offline or absent CPU.
- */
-static __always_inline bool
-cpu_known(u32 cpu)
-{
-	u32 *cap = bpf_map_lookup_elem(&cpu_capacity, &cpu);
-
-	return cap && *cap;
-}
-
-static __always_inline u32
-cpu_tier(u32 cpu)
-{
-	u8 *t;
-
-	if (!cpu_known(cpu))
-		return MAX_TIERS;
-	t = bpf_map_lookup_elem(&cpu_tier_map, &cpu);
-	return t && *t < MAX_TIERS ? *t : MAX_TIERS;
-}
-
-static __always_inline u32
-cpu_tier_clamped(u32 cpu, u32 nt)
-{
-	u32 t = cpu_tier(cpu);
-
-	return t < nt ? t : nt - 1;
-}
-
-static __always_inline const struct cpumask *
-tier_cpumask(u32 tier)
-{
-	struct tier_mask_val *v;
-	u32 key = tier;
-
-	v = bpf_map_lookup_elem(&tier_masks, &key);
-	return v ? cast_mask(v->mask) : NULL;
-}
-
-static __always_inline s32
-task_hint(struct task_struct *p)
-{
-	struct auction_task_ctx *t = get_task_ctx(p);
-
-	return t ? t->wake_hint : -1;
-}
-
-/*
- * Encode signed φ into an unsigned DSQ vtime key such that a larger φ
- * yields a smaller key (kernel DSQ sorts ascending → highest φ served first).
- */
 static __always_inline u64
-encode_phi(s64 phi)
+to_time(u64 work, u32 cpu)
 {
-	if (phi >= 0)
-		return PHI_BIAS - (u64)phi;
-	return PHI_BIAS + (u64)(-phi);
+	return work * SPEED_ONE / (tier_speed[tier_of(cpu)] ?: 1);
+}
+
+static __always_inline u64
+length(const struct task_ctx *t, u64 burst)
+{
+	u64 est = t->est_ns[t->phase & 1];
+
+	return est > burst ? est : burst;
+}
+
+static __always_inline u64
+weigh(const struct task_struct *p, u64 work)
+{
+	if ((p->flags & PF_KTHREAD) && p->nr_cpus_allowed == 1)
+		return 0;
+	return work * NICE0_WEIGHT / (p->scx.weight ?: 1);
 }
 
 static __always_inline bool
-key_bids(u64 key)
+is_hog(const struct task_struct *p, const struct task_ctx *t, u64 burst)
 {
-	return key <= PHI_BIAS;
+	return weigh(p, length(t, burst)) >= (t->slept ? HOG_LEN : TRIAL_SLICE);
 }
 
 static __always_inline u64
-key_price(u64 key)
+charge(const struct task_struct *p, u64 work)
 {
-	return key < PHI_BIAS ? PHI_BIAS - key : 0;
-}
+	u64 ns = weigh(p, work) * kappa;
 
-/*
- * Length l_i used for φ.  The completed-burst EWMA lags a task whose
- * current burst is already longer, so the running burst is a lower bound:
- * a CPU hog that never sleeps is priced by how long it has actually held
- * the CPU, not by a stale estimate.
- */
-static __always_inline u64
-len_with_burst(const struct auction_task_ctx *tctx, u64 burst)
-{
-	u64 len = tctx->len_est_ns > burst ? tctx->len_est_ns : burst;
-
-	return len < LEN_CAP_NS ? len : LEN_CAP_NS;
+	return ns < CHARGE_MAX ? ns : CHARGE_MAX;
 }
 
 static __always_inline u64
-task_len_ns(const struct auction_task_ctx *tctx)
+wake_key(const struct task_struct *p, const struct task_ctx *t, u64 now)
 {
-	return len_with_burst(tctx, tctx->burst_ns);
-}
+	u64 len = length(t, 0);
 
-/*
- * φ_κ of a task on tier κ (eq:phi, rescaled to weight-units).
- *
- *   l_q  = round(len_ns / QUANTUM)     (length in quanta, integer)
- *   φ_κ  = 2·w · η_κ/η_0 − c_κ · l_q
- *
- * Earlier (weight × ns) formulation produced |φ| ≈ 1e10, which dominated
- * the budget scale and pushed VCG payments to either clamp at zero (free)
- * or drain the bucket in a single dispatch.  Dividing by the quantum
- * normalises φ to the same magnitude as the weight, making the budget and
- * replenishment constants from s4 directly reusable.
- *
- * Integer-quantum discretisation of the cost term: sub-quantum tasks
- * collapse to l_q=0 (cost=0), so same-weight short tasks share a single φ
- * key and the DSQ falls back to insertion order within that bucket —
- * restores hackbench's natural FIFO producer-consumer pairing that the
- * original ns-precision cost destroyed.  Long-running tasks (l_q ≥ 1)
- * still rank by integer quanta.  v_i is scaled by PHI_VALUE_SHIFT; cost
- * stays at native scale, so the sign of φ still flips once the contract
- * dominates the value.
- */
-static __always_inline s64
-phi_on(const struct auction_ctx *gdata, u32 weight, u64 len_ns, u32 tier,
-       u64 *cost_out)
-{
-	u32 t = tier < MAX_TIERS ? tier : MAX_TIERS - 1;
-	u64 cap0 = gdata->tier_cap[0] ?: CAPACITY_SCALE;
-	u64 capt = gdata->tier_cap[t] ?: cap0;
-	u64 cost = gdata->tier_cost[t] ?: C_P_DEF * capt / cap0;
-	u64 v = (u64)weight * capt / cap0;
-	u64 l_q = (len_ns + QUANTUM / 2) / QUANTUM;
-
-	if (cost_out)
-		*cost_out = cost * l_q;
-	return ((s64)v << PHI_VALUE_SHIFT) - (s64)(cost * l_q);
-}
-
-static __always_inline s64
-bid_of(const struct auction_task_ctx *tctx, s64 phi, u64 cost)
-{
-	s64 bid = (s64)(tctx->budget >> BUDGET_SHIFT) - (s64)cost;
-
-	if (bid > phi)
-		bid = phi;
-	if (bid >= 0)
-		return bid;
-	return phi < 0 ? phi : -1;
-}
-
-/*
- * Shortest length (ns) at which φ_κ of a @weight task on @tier turns
- * negative, ~0ULL if it never does (len is capped at LEN_CAP_NS).
- */
-static __always_inline u64
-neg_len_threshold(const struct auction_ctx *gdata, u32 weight, u32 tier)
-{
-	u32 t = tier < MAX_TIERS ? tier : MAX_TIERS - 1;
-	u64 cap0 = gdata->tier_cap[0] ?: CAPACITY_SCALE;
-	u64 capt = gdata->tier_cap[t] ?: cap0;
-	u64 cost = gdata->tier_cost[t] ?: C_P_DEF * capt / cap0;
-	u64 v = (u64)weight * capt / cap0;
-	u64 lq_min = cost ? (v << PHI_VALUE_SHIFT) / cost + 1
-			  : MAX_CONTRACT_LENGTH + 1;
-
-	if (lq_min > MAX_CONTRACT_LENGTH)
-		return ~0ULL;
-	return lq_min * QUANTUM - QUANTUM / 2;
-}
-
-/*
- * Length threshold (ns) at which a @weight task on @tier is classified as a
- * sustained hog: both multi-slice (≥ HOG_LEN_NS) and φ_κ < 0, so high-weight
- * tasks whose φ is still positive are never preempted as hogs.
- */
-static __always_inline u64
-hog_len_threshold(const struct auction_ctx *gdata, u32 weight, u32 tier)
-{
-	u64 neg = neg_len_threshold(gdata, weight, tier);
-	u64 hog = HOG_LEN_NS;
-
-	if (neg == ~0ULL)
-		return ~0ULL;
-	return neg > hog ? neg : hog;
+	if (len < TINY)
+		return now;
+	return now + charge(p, len <= QUANTUM ? QUANTUM : slice_ns);
 }
 
 static __always_inline u64
-hog_at_ns(const struct auction_ctx *gdata, const struct auction_task_ctx *tctx,
-	  u32 weight, u32 tier, u64 now)
+requeue_key(const struct task_struct *p, const struct task_ctx *t, u64 now)
 {
-	u64 thr, min_at, at;
+	u64 key = t->key + weigh(p, t->stint_ns) * kappa, max = now + charge(p, slice_ns);
 
-	if (tctx->aged)
-		return 0;
-	thr = hog_len_threshold(gdata, weight, tier);
-	if (thr == ~0ULL)
-		return 0;
-	min_at = now + hog_min_run_ns;
-	if (tctx->len_est_ns >= thr || tctx->burst_ns >= thr)
-		return min_at;
-	at = now + (thr - tctx->burst_ns);
-	return at < min_at ? min_at : at;
+	return key < now ? now : key < max ? key : max;
+}
+
+static __always_inline u64
+ran_since(const struct task_struct *p, const struct task_ctx *t)
+{
+	u64 exec = p->se.sum_exec_runtime;
+
+	return exec > t->exec_at ? exec - t->exec_at : 0;
 }
 
 static __always_inline void
-set_cpu_hog_at(u64 val)
+account(struct task_struct *p, struct task_ctx *t, struct cpu_ctx *c)
 {
-	u32 key = bpf_get_smp_processor_id();
-	u64 *slot = bpf_map_lookup_elem(&cpu_hog_at, &key);
+	u64 ran = ran_since(p, t), work = to_work(ran, scx_bpf_task_cpu(p));
 
-	if (slot)
-		*slot = val;
+	if (cpuperf_util)
+		c->busy_ns += ran;
+	t->exec_at   = p->se.sum_exec_runtime;
+	t->stint_ns += work;
+	t->burst_ns += work;
+	if (t->burst_ns > BURST_MAX)
+		t->burst_ns = BURST_MAX;
 }
 
-/*
- * wake_preempt: find an allowed CPU whose current task has been a preemptible
- * hog the longest, preferring @want_tier, and claim it so concurrent wake-ups
- * pick different victims.  Returns -1 if none.
- */
-static __always_inline s32
-claim_hog_cpu(struct task_struct *p, const struct auction_ctx *gdata,
-	      u32 want_tier, u64 now)
+static __always_inline u64
+best_key(u64 dsq, s32 cpu)
 {
-	u64 best_at = ~0ULL, other_at = ~0ULL;
-	s32 best = -1, other = -1;
-	u32 n = gdata->nr_ranked;
-	u64 *slot;
-	u32 i, key;
+	struct task_struct *p = __COMPAT_scx_bpf_dsq_peek(dsq);
+	u32 seen = 0;
 
-	if (n > MAX_CPUS)
-		n = MAX_CPUS;
-	bpf_for(i, 0, n) {
-		u32 *cp;
-		u64 at;
-		u32 c;
+	if (!p)
+		return NO_KEY;
+	if (bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
+		return p->scx.dsq_vtime;
+	bpf_for_each(scx_dsq, p, dsq, 0)
+		if (bpf_cpumask_test_cpu(cpu, p->cpus_ptr) || ++seen >= SCAN_MAX)
+			return p->scx.dsq_vtime;
+	return NO_KEY;
+}
 
-		key = i;
-		cp = bpf_map_lookup_elem(&cpu_rank, &key);
-		if (!cp)
+static __always_inline bool
+queues_fresh(s32 cpu, u64 now)
+{
+	return best_key(SHORT_DSQ, cpu) + FRESH >= now &&
+	       best_key(LONG_DSQ, cpu) + FRESH >= now &&
+	       best_key(CPU_DSQ(cpu), cpu) + FRESH >= now;
+}
+
+static __always_inline bool
+claim(struct task_struct *p, u64 now)
+{
+	struct task_ctx *t = task_ctx(p);
+	u64 last;
+
+	if (!t)
+		return false;
+	last = t->claim_at;
+	return now - last >= CLAIM_PERIOD &&
+	       __sync_val_compare_and_swap(&t->claim_at, last, now) == last;
+}
+
+static __always_inline bool
+claim_waiter(u64 dsq, s32 cpu, u64 now)
+{
+	struct task_struct *p = __COMPAT_scx_bpf_dsq_peek(dsq);
+	u32 seen = 0;
+
+	if (!p)
+		return false;
+	if (bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
+		return claim(p, now);
+	bpf_for_each(scx_dsq, p, dsq, 0) {
+		if (bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
+			return claim(p, now);
+		if (++seen >= SCAN_MAX)
 			break;
-		c = *cp;
-		slot = bpf_map_lookup_elem(&cpu_hog_at, &c);
-		if (!slot)
+	}
+	return false;
+}
+
+static __always_inline s32
+claim_hog(struct task_struct *p, u64 now)
+{
+	u64 best_rank = ~0ULL, best_at = 0, at, rank, *slot;
+	s32 best = -1;
+	u32 i, cpu;
+
+	bpf_for(i, 0, nr_ranked) {
+		if (i >= MAX_CPUS)
+			break;
+		cpu = cpu_rank[i];
+		if (!(slot = claim_slot(cpu)))
 			continue;
 		at = READ_ONCE(*slot);
-		if (!at || at > now)
+		if (!at || at > now || !bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
 			continue;
-		if (!bpf_cpumask_test_cpu(c, p->cpus_ptr))
-			continue;
-		if (cpu_tier(c) == want_tier) {
-			if (at < best_at) {
-				best_at = at;
-				best = (s32)c;
-			}
-		} else if (at < other_at) {
-			other_at = at;
-			other = (s32)c;
+		rank = at + tier_of(cpu) * now;
+		if (rank < best_rank) {
+			best_rank = rank;
+			best_at   = at;
+			best      = cpu;
 		}
 	}
-	if (best < 0) {
-		best = other;
-		best_at = other_at;
-	}
-	if (best < 0)
-		return -1;
-
-	key = (u32)best;
-	slot = bpf_map_lookup_elem(&cpu_hog_at, &key);
-	if (!slot || __sync_val_compare_and_swap(slot, best_at, 0) != best_at)
+	if (best < 0 || !(slot = claim_slot(best)) ||
+	    __sync_val_compare_and_swap(slot, best_at, ~0ULL) != best_at)
 		return -1;
 	return best;
 }
 
-/*
- * Credit the last sleep to the budget.  Token bucket capped at budget_max.
- * Mirrors theory §2.4 "Аллокация задаче … допустима, если p_i ≤ B_i^t":
- * sleep accrues credit; the budget cap prevents permanent stockpiling.
- *
- * sleep_start_ns is set only when the task blocks (ops.quiescent with
- * SCX_DEQ_SLEEP) and cleared here, so each sleep is credited exactly once
- * whichever path woke the task (ops.enqueue, or ops.running after a
- * select_cpu direct dispatch that skipped enqueue).  Time spent running or
- * waiting in a DSQ is never credited.
- */
-static __always_inline u64
-budget_cap(u32 weight)
+static __always_inline bool
+none_idle(void)
 {
-	return (u64)weight * BUDGET_MUL << BUDGET_SHIFT;
+	const struct cpumask *idle = scx_bpf_get_idle_cpumask();
+	bool none = bpf_cpumask_empty(idle);
+
+	scx_bpf_put_idle_cpumask(idle);
+	return none;
 }
 
-static __always_inline void
-budget_replenish(struct auction_task_ctx *tctx, u64 now)
+static __always_inline s32
+pick_idle(struct task_struct *p, s32 prev, u64 wake_flags)
 {
-	u32 weight = tctx->weight_cached ?: 1;
-	u64 idle_ns;
+	struct tier_mask *m;
+	u32 i, tier;
+	s32 cpu;
 
-	if (!tctx->sleep_start_ns)
-		return;
-	if (now <= tctx->sleep_start_ns) {
-		tctx->sleep_start_ns = 0;
-		return;
-	}
-
-	idle_ns = now - tctx->sleep_start_ns;
-	if (idle_ns > REPLENISH_IDLE_CAP)
-		idle_ns = REPLENISH_IDLE_CAP;
-
-	tctx->budget += (idle_ns * weight << BUDGET_SHIFT) / REPLENISH_DIV;
-	if (tctx->budget > budget_cap(weight))
-		tctx->budget = budget_cap(weight);
-
-	tctx->sleep_start_ns = 0;
-}
-
-static __always_inline void
-budget_charge(struct auction_task_ctx *tctx, u64 charge)
-{
-	tctx->budget = tctx->budget > charge ? tctx->budget - charge : 0;
-}
-
-/*
- * Charge the CPU time since exec_at_run, fold it into the current burst and
- * restart the measurement.  sum_exec_runtime is brought up to date by update_curr_scx()
- * before both callers (ops.stopping, and ops.dispatch for @prev), so this
- * is correct on every dispatch path and across kernel slice refills.
- */
-static __always_inline void
-account_run(struct task_struct *p, struct auction_task_ctx *tctx,
-	    const struct auction_ctx *gdata)
-{
-	u32 t = tctx->ran_tier < MAX_TIERS ? tctx->ran_tier : MAX_TIERS - 1;
-	u64 exec = p->se.sum_exec_runtime;
-	u64 ran = exec > tctx->exec_at_run ? exec - tctx->exec_at_run : 0;
-	u64 paid = ran < LEN_CAP_NS ? ran : LEN_CAP_NS;
-
-	if (gdata)
-		budget_charge(tctx, (gdata->tier_cost[t] * paid << BUDGET_SHIFT) /
-				    QUANTUM);
-	tctx->burst_ns   += ran;
-	tctx->exec_at_run = exec;
-}
-
-/*
- * Tiers @p may run on, as a bitmask.  Unrestricted tasks are the common
- * case and skip the scan; per-CPU tasks resolve in O(1).  CPUs the loader
- * did not classify are ignored.
- */
-static __always_inline u32
-task_tiers(struct task_struct *p, u32 nt)
-{
-	u32 all = (1u << nt) - 1;
-	u32 mask = 0;
-	u32 n;
-	s32 c;
-
-	if (p->nr_cpus_allowed >= (int)scx_bpf_nr_cpu_ids())
-		return all;
-
-	if (p->nr_cpus_allowed == 1) {
-		u32 t = cpu_tier(bpf_cpumask_first(p->cpus_ptr));
-
-		return t < nt ? 1u << t : all;
-	}
-
-	n = nr_cpu_bound();
-	bpf_for(c, 0, n) {
-		u32 t;
-
-		if (!bpf_cpumask_test_cpu(c, p->cpus_ptr))
-			continue;
-		t = cpu_tier(c);
-		if (t < nt)
-			mask |= 1u << t;
-		if (mask == all)
+	if (none_idle())
+		return -1;
+	bpf_for(i, 0, 2 * nr_tiers) {
+		tier = i / 2;
+		m = bpf_map_lookup_elem(&tier_masks, &tier);
+		if (!m || !m->mask)
 			break;
+		cpu = scx_bpf_select_cpu_and(p, prev, wake_flags, cast_mask(m->mask),
+					     i & 1 ? 0 : SCX_PICK_IDLE_CORE);
+		if (cpu >= 0)
+			return cpu;
 	}
-	return mask ?: all;
-}
-
-/*
- * A task just moved to AGED: make sure a CPU that may run it looks at AGED
- * soon, rather than waiting for one of its CPUs to dispatch for
- * some other reason (a pinned task's only CPU may be idle).
- */
-static __always_inline void
-kick_for(struct task_struct *p)
-{
-	s32 cpu = scx_bpf_pick_idle_cpu(p->cpus_ptr, 0);
-
-	if (cpu >= 0)
-		scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
-}
-
-static __always_inline struct cpu_ctx *
-get_cpu_ctx(void)
-{
-	u32 key = 0;
-
-	return bpf_map_lookup_elem(&cpu_ctxs, &key);
-}
-
-static __always_inline void
-cpuperf_update(s32 cpu, u64 now)
-{
-	struct cpu_ctx *cc = get_cpu_ctx();
-	u64 dt, util;
-
-	if (!cc)
-		return;
-	if (cc->run_at && now > cc->run_at) {
-		cc->busy_ns += now - cc->run_at;
-		cc->run_at = now;
-	}
-	if (!cc->last_eval) {
-		cc->last_eval = now;
-		cc->prev_busy = cc->busy_ns;
-		return;
-	}
-	if (now <= cc->last_eval || now - cc->last_eval < CPUPERF_PERIOD_NS)
-		return;
-
-	dt = now - cc->last_eval;
-	util = (cc->busy_ns - cc->prev_busy) * SCX_CPUPERF_ONE / dt;
-	if (util >= SCX_CPUPERF_ONE - SCX_CPUPERF_ONE / 4)
-		util = SCX_CPUPERF_ONE;
-	scx_bpf_cpuperf_set(cpu, util);
-	cc->last_eval = now;
-	cc->prev_busy = cc->busy_ns;
+	return -1;
 }
 
 static __always_inline bool
-uncontested(u32 nt, u64 now)
+handoff(struct task_struct *p, s32 cpu, u64 wake_flags)
 {
-	struct task_struct *head;
-	u32 t;
+	struct task_struct *waker = bpf_get_current_task_btf();
+	u64 *hog = claim_slot(cpu);
 
-	if (scx_bpf_dsq_nr_queued(AUCTION_DSQ_AGED))
+	if (!(wake_flags & SCX_WAKE_SYNC) || (waker->flags & PF_EXITING) ||
+	    !(waker->scx.flags & SCX_TASK_QUEUED) || !hog || *hog ||
+	    !bpf_cpumask_test_cpu(cpu, p->cpus_ptr) ||
+	    scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | (u64)cpu) ||
+	    !queues_fresh(cpu, scx_bpf_now()))
 		return false;
-	bpf_for(t, 0, nt) {
-		struct auction_task_ctx *th;
-
-		head = __COMPAT_scx_bpf_dsq_peek(tier_dsq(t));
-		if (!head)
-			continue;
-		th = get_task_ctx(head);
-		if (!th || (now > th->enq_at_ns &&
-			    now - th->enq_at_ns > sync_wait_ns))
-			return false;
-	}
+	if (waker->scx.slice > WAKER_SLICE)
+		scx_bpf_task_set_slice(waker, WAKER_SLICE);
 	return true;
 }
 
-/* ── sched_ext ops ───────────────────────────────────────────────────────── */
-
 s32
-BPF_STRUCT_OPS(auction_select_cpu,
-	       struct task_struct *p,
-	       s32                 prev_cpu,
-	       u64                 wake_flags)
+BPF_STRUCT_OPS(auction_select_cpu, struct task_struct *p, s32 prev, u64 wake_flags)
 {
-	struct auction_ctx *gdata = get_ctx();
-	struct auction_task_ctx *tctx;
-	bool is_idle = false;
-	s32 cpu = -1;
-	u32 nt = nr_tiers_of(gdata);
-	u32 i, n, prev_tier;
+	s32 cpu = bpf_get_smp_processor_id();
+	struct task_ctx *t = task_ctx(p);
 
-	tctx = get_task_ctx(p);
-	if (tctx) {
-		tctx->wake_prev_cpu = prev_cpu;
-		tctx->wake_hint = (wake_flags & SCX_WAKE_SYNC) ?
-			(s32)bpf_get_smp_processor_id() : prev_cpu;
-	}
-
-	if (idle_pick == IDLE_PICK_CORE) {
-		u32 t;
-
-		bpf_for(t, 0, nt - 1) {
-			const struct cpumask *tm = tier_cpumask(t);
-
-			if (!tm)
-				continue;
-			cpu = scx_bpf_select_cpu_and(p, prev_cpu, wake_flags,
-						     tm, SCX_PICK_IDLE_CORE);
-			if (cpu >= 0)
-				break;
-		}
+	if (t)
+		t->prev_cpu = prev;
+	if (handoff(p, cpu, wake_flags)) {
+		stat_inc(STAT_HANDOFF);
+	} else {
+		cpu = pick_idle(p, prev, wake_flags & ~(u64)SCX_WAKE_SYNC);
 		if (cpu < 0)
-			cpu = scx_bpf_select_cpu_and(p, prev_cpu, wake_flags,
-						     p->cpus_ptr,
-						     SCX_PICK_IDLE_CORE);
-		if (cpu < 0)
-			cpu = scx_bpf_select_cpu_and(p, prev_cpu, wake_flags,
-						     p->cpus_ptr, 0);
-		if (cpu < 0) {
-			cpu = prev_cpu;
-			goto no_idle;
-		}
-		is_idle = true;
-		goto have_cpu;
+			return prev;
+		stat_inc(STAT_IDLE);
 	}
-
-	/*
-	 * Fast-tier scan (model §2.4 Allocation rule, refined):  prefer an
-	 * idle CPU of the fastest tiers first — "land on the strongest core
-	 * that's free".  Avoids the select_cpu_dfl bias toward prev_cpu which
-	 * routinely strands single-threaded passmark workers on E-cores.
-	 *
-	 * Fast path: cache-warm prev_cpu wins if it is an idle tier-0 CPU.
-	 */
-	if (prev_cpu >= 0 && cpu_tier((u32)prev_cpu) == 0 &&
-	    bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
-	    scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
-		cpu = prev_cpu;
-		is_idle = true;
-		goto have_cpu;
-	}
-
-	/*
-	 * Scan the loader's capacity-ordered CPU list, every tier but the
-	 * slowest (all CPUs on a homogeneous machine).
-	 */
-	n = gdata ? gdata->nr_ranked : 0;
-	if (n > MAX_CPUS)
-		n = MAX_CPUS;
-	prev_tier = prev_cpu >= 0 ? cpu_tier((u32)prev_cpu) : MAX_TIERS;
-	bpf_for(i, 0, n) {
-		u32 key = i;
-		u32 *c = bpf_map_lookup_elem(&cpu_rank, &key);
-		u32 t;
-
-		if (!c)
-			break;
-		t = cpu_tier(*c);
-		if (nt > 1 && t + 1 >= nt)
-			break;
-		if (t && t == prev_tier) {
-			prev_tier = MAX_TIERS;
-			if (bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
-			    scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
-				cpu = prev_cpu;
-				is_idle = true;
-				break;
-			}
-		}
-		if (!bpf_cpumask_test_cpu(*c, p->cpus_ptr))
-			continue;
-		if (scx_bpf_test_and_clear_cpu_idle(*c)) {
-			cpu = *c;
-			is_idle = true;
-			break;
-		}
-	}
-
-	/* No idle fast CPU: fall back to default selector (lets idle E be picked). */
-	if (cpu < 0)
-		cpu = scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
-
-no_idle:
-	if (sync_local && !is_idle && (wake_flags & SCX_WAKE_SYNC) &&
-	    uncontested(nt, bpf_ktime_get_ns())) {
-		s32 w = bpf_get_smp_processor_id();
-
-		if (bpf_cpumask_test_cpu(w, p->cpus_ptr) &&
-		    !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | (u64)w)) {
-			struct task_struct *waker = bpf_get_current_task_btf();
-
-			if ((waker->scx.flags & SCX_TASK_QUEUED) &&
-			    !(waker->flags & PF_EXITING)) {
-				if (waker->scx.slice > sync_wait_ns)
-					scx_bpf_task_set_slice(waker, sync_wait_ns);
-				stat_inc(STAT_SYNC_HANDOFF);
-				scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL,
-						   cpu_tier((u32)w) == 0 ?
-						   AUCTION_SLICE_P : AUCTION_SLICE_E,
-						   0);
-				return w;
-			}
-		}
-	}
-
-have_cpu:
-	if (cpu >= 0 && is_idle && sync_local && (wake_flags & SCX_WAKE_SYNC) &&
-	    cpu == (s32)bpf_get_smp_processor_id()) {
-		struct task_struct *waker = bpf_get_current_task_btf();
-
-		if ((waker->scx.flags & SCX_TASK_QUEUED) &&
-		    waker->scx.slice > sync_wait_ns)
-			scx_bpf_task_set_slice(waker, sync_wait_ns);
-	}
-	if (cpu >= 0 && is_idle) {
-		stat_inc(STAT_DIRECT_IDLE);
-		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL,
-				   cpu_tier((u32)cpu) == 0 ? AUCTION_SLICE_P
-							   : AUCTION_SLICE_E,
-				   0);
-	}
-
+	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, SCX_SLICE_DFL, 0);
 	return cpu;
 }
 
 void
 BPF_STRUCT_OPS(auction_enqueue, struct task_struct *p, u64 enq_flags)
 {
-	struct auction_ctx      *gdata = get_ctx();
-	struct auction_task_ctx *tctx  = get_task_ctx(p);
-	u32 weight, tiers, nt, best, tier, t;
-	u64 now, len_ns, slice_ns, cost;
-	s64 best_phi = 0, phi, bid;
-	bool is_wakeup, from_select;
+	bool pinned = p->nr_cpus_allowed == 1;
+	s32 home = scx_bpf_task_cpu(p), prev, cpu;
+	struct task_ctx *t = task_ctx(p);
+	u64 now = scx_bpf_now(), dsq;
 
-	/*
-	 * ops.enqueue must always hand the task to some DSQ; returning
-	 * without inserting leaves it runnable but unqueued until the
-	 * watchdog ejects the scheduler.
-	 */
-	if (!gdata || !tctx) {
-		stat_inc(STAT_NO_CTX);
-		scx_bpf_dsq_insert(p, SCX_DSQ_GLOBAL, AUCTION_SLICE_P,
-				   enq_flags);
+	if (!t) {
+		scx_bpf_dsq_insert(p, SCX_DSQ_GLOBAL, SCX_SLICE_DFL, enq_flags);
 		return;
 	}
-
-	now     = bpf_ktime_get_ns();
-	weight  = p->scx.weight       ?: 1;
-	tctx->weight_cached = weight;
-	is_wakeup = (enq_flags & SCX_ENQ_WAKEUP) || !tctx->ran;
-	from_select = is_wakeup && tctx->wake_prev_cpu >= 0;
-	if (!from_select)
-		tctx->wake_hint = scx_bpf_task_cpu(p);
-
-	/* Credits the preceding sleep; no-op for preempt re-enqueues. */
-	budget_replenish(tctx, now);
-
-	/*
-	 * Tier routing: κ* = argmax_κ φ_κ over the tiers the task may run on,
-	 * ties to the faster tier, re-evaluated on every enqueue.  Within one
-	 * burst l_i only grows, so φ only falls and a preempted task moves to
-	 * a slower tier at most once per burst — no ping-pong.  A task whose
-	 * affinity excludes a tier is never queued there: that tier's CPUs
-	 * could not run it and the other tiers' CPUs only look at it when
-	 * their own DSQ is empty.
-	 */
-	nt     = nr_tiers_of(gdata);
-	len_ns = task_len_ns(tctx);
-	tiers  = task_tiers(p, nt);
-	best   = MAX_TIERS;
-	bpf_for(t, 0, nt) {
-		if (!(tiers & (1u << t)))
-			continue;
-		phi = phi_on(gdata, weight, len_ns, t, NULL);
-		if (best == MAX_TIERS || phi > best_phi) {
-			best = t;
-			best_phi = phi;
-		}
+	if (!t->queued) {
+		t->key    = t->stint_ns ? requeue_key(p, t, now) : wake_key(p, t, now);
+		t->queued = 1;
 	}
-	if (best >= nt)
-		best = 0;
-	tier = best;
-	phi  = phi_on(gdata, weight, len_ns, tier, &cost);
-	bid  = bid_of(tctx, phi, cost);
+	prev = pinned ? home : t->prev_cpu;
+	t->prev_cpu = -1;
 
-	/*
-	 * Latency guard (wake_preempt): an established SCHED_NORMAL wake-up
-	 * that bids (tctx->ran ensures newly forked neutral-prior hogs do not
-	 * preempt) takes over a CPU running a sustained hog past
-	 * hog_min_run_ns.  Against a hog its price is 0.
-	 */
-	if (wake_preempt && (enq_flags & SCX_ENQ_WAKEUP) && tctx->ran &&
-	    !p->policy && bid >= 0) {
-		s32 victim = claim_hog_cpu(p, gdata, best, now);
-
-		if (victim >= 0) {
-			u32 v_tier = cpu_tier_clamped((u32)victim, nt);
-
-			tctx->wake_prev_cpu = -1;
+	if (enq_flags & SCX_ENQ_WAKEUP) {
+		if (prev >= 0 && bpf_cpumask_test_cpu(prev, p->cpus_ptr) &&
+		    scx_bpf_test_and_clear_cpu_idle(prev)) {
+			stat_inc(STAT_IDLE);
+			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | (u64)prev,
+					   SCX_SLICE_DFL, enq_flags);
+			return;
+		}
+		if (t->slept && !p->policy && !is_hog(p, t, 0) &&
+		    (cpu = claim_hog(p, now)) >= 0) {
 			stat_inc(STAT_PREEMPT);
-			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | (u64)victim,
-					   v_tier ? AUCTION_SLICE_E
-						  : AUCTION_SLICE_P,
-					   enq_flags | SCX_ENQ_PREEMPT);
+			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | (u64)cpu,
+					   SCX_SLICE_DFL, enq_flags | SCX_ENQ_PREEMPT);
 			return;
 		}
 	}
 
-	/*
-	 * Asymmetric spill to a slower tier (extension §X.1 mirrored from
-	 * s4).  When the chosen tier's queue is saturated and relatively more
-	 * crowded than a slower tier in normalised depth, route the task to
-	 * the first such tier to keep all cores busy on big-P / small-E and
-	 * big-E / small-P silicon alike.  Cross-multiplied to avoid a 64-bit
-	 * divide on the hot path:
-	 *   Q_κ · K_j > Q_j · K_κ  ⇒  κ is the bottleneck, spill to j.
-	 */
-	{
-		u32 k = best < MAX_TIERS ? best : 0;
-		u32 kk = gdata->tier_cpus[k];
-		u64 qk = scx_bpf_dsq_nr_queued(tier_dsq(k));
-		u32 j;
+	dsq = is_hog(p, t, t->burst_ns) ? LONG_DSQ : pinned ? CPU_DSQ(home) : SHORT_DSQ;
+	stat_inc(dsq == LONG_DSQ ? STAT_LONG : STAT_SHORT);
+	scx_bpf_dsq_insert_vtime(p, dsq, SCX_SLICE_DFL, t->key, enq_flags);
 
-		if (kk && qk >= kk && k + 1 == nt && nt > 2) {
-			u32 d;
-
-			bpf_for(d, 1, nt - 1) {
-				u32 kj;
-				u64 qj;
-
-				j = nt - 1 - d;
-				if (!(tiers & (1u << j)) || j >= MAX_TIERS)
-					continue;
-				kj = gdata->tier_cpus[j];
-				if (!kj)
-					continue;
-				qj = scx_bpf_dsq_nr_queued(tier_dsq(j));
-				if (qj < kj || qk * kj > qj * kk) {
-					tier = j;
-					stat_inc(STAT_SPILL);
-					break;
-				}
-			}
-		} else if (kk && qk >= kk) {
-			bpf_for(j, k + 1, nt) {
-				u32 kj;
-				u64 qj;
-
-				if (!(tiers & (1u << j)) || j >= MAX_TIERS)
-					continue;
-				kj = gdata->tier_cpus[j];
-				if (!kj)
-					continue;
-				qj = scx_bpf_dsq_nr_queued(tier_dsq(j));
-				if (qj < kj || qk * kj > qj * kk) {
-					tier = j;
-					stat_inc(STAT_SPILL);
-					break;
-				}
-			}
-		}
-	}
-
-	if (tier != best) {
-		phi = phi_on(gdata, weight, len_ns, tier, &cost);
-		bid = bid_of(tctx, phi, cost);
-	}
-	if (phi > 0 && bid < phi)
-		stat_inc(STAT_CAPPED);
-	slice_ns = tier ? AUCTION_SLICE_E : AUCTION_SLICE_P;
-
-	/*
-	 * Cache-warm pin on wake-up (extension §X.5 mirrored from s4).  If
-	 * the task is waking and its previously-used CPU is in the chosen
-	 * tier and currently idle, dispatch directly to that CPU's local
-	 * DSQ — bypasses the auction queue but only when the resource is
-	 * uncontested (consistent with theory §2.4: φ-argmax binds only when
-	 * K_κ^t < |eligible tasks|).  Empirically saves a queue-trip + an
-	 * IPI when the prev_cpu is already hot.
-	 */
-	if (is_wakeup) {
-		s32 prev_cpu = tctx->wake_prev_cpu;
-		tctx->wake_prev_cpu = -1;
-		/* select_task_rq() skips ops.select_cpu for single-CPU tasks. */
-		if (prev_cpu < 0 && p->nr_cpus_allowed == 1)
-			prev_cpu = scx_bpf_task_cpu(p);
-		if (prev_cpu >= 0 && cpu_tier((u32)prev_cpu) == tier &&
-		    bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
-		    scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
-			stat_inc(STAT_PIN);
-			scx_bpf_dsq_insert(p,
-				SCX_DSQ_LOCAL_ON | (u64)prev_cpu,
-				slice_ns, enq_flags);
-			if ((s32)bpf_get_smp_processor_id() != prev_cpu)
-				scx_bpf_kick_cpu(prev_cpu, SCX_KICK_IDLE);
-			return;
-		}
-	}
-
-	stat_inc(STAT_ENQ_T0 + (tier < MAX_TIERS ? tier : 0));
-	tctx->enq_at_ns = now;
-
-	scx_bpf_dsq_insert_vtime(p, tier_dsq(tier), slice_ns, encode_phi(bid),
-				 enq_flags);
-
-	/*
-	 * Work-conservation kick: wake any idle CPU in the task's allowed set
-	 * so a newly queued task does not wait for a peer's slice expiry.
-	 */
-	{
-		s32 idle_cpu = scx_bpf_pick_idle_cpu(p->cpus_ptr, 0);
-		if (idle_cpu >= 0 &&
-		    idle_cpu != (s32)bpf_get_smp_processor_id())
-			scx_bpf_kick_cpu(idle_cpu, SCX_KICK_IDLE);
-	}
-
-}
-
-/*
- * Run one auction round on `src_dsq`: read the head and the runner-up (the next
- * task this CPU may run) via a DSQ iterator, dispatch the head to SCX_DSQ_LOCAL
- * and charge it the runner-up's bid.
- * With tie_k set, an equal-φ task among the tie_k entries after the head
- * whose wake hint is this CPU wins instead of the head; φ_j is then the
- * head's, which is the same value, so the payment does not change.
- *
- * Returns true if a task was dispatched (SCX_DSQ_LOCAL got something) and
- * the caller should stop trying.
- *
- * MUST be __always_inline:  (1) the BPF verifier requires non-inlined
- * subprograms to return scalar int, not bool; (2) more importantly, the
- * bpf_iter_scx_dsq_* reference must be released along every control-flow
- * path of the enclosing function, which is awkward to express across a
- * subprogram boundary.
- */
-static __always_inline bool
-auction_try_round(u64 src_dsq, s32 cpu)
-{
-	struct bpf_iter_scx_dsq it;
-	struct task_struct *p_head, *p_top, *p_runner = NULL, *p;
-	struct auction_task_ctx *t_top;
-	u64 price = 0, bid;
-	bool dispatched = false;
-	bool head_local;
-	u32 i;
-	int err;
-
-	/*
-	 * Allocate the iter unconditionally — BPF verifier tracks the
-	 * reference even on failure, so destroy MUST be called on every path.
-	 */
-	err = bpf_iter_scx_dsq_new(&it, src_dsq, 0);
-	if (err)
-		goto out;
-
-	p_head = bpf_iter_scx_dsq_next(&it);
-	if (!p_head)
-		goto out;
-
-	/*
-	 * CPU-affinity guard.  scx_bpf_dsq_move(&it, p, SCX_DSQ_LOCAL, 0)
-	 * unconditionally targets the *calling* CPU's local DSQ; the kernel
-	 * crashes with "SCX_DSQ_LOCAL[_ON] target CPU N not allowed" if p is
-	 * pinned away from us (typical case: per-CPU kworkers).  Redirect
-	 * such tasks to an idle allowed CPU's local DSQ and treat this round
-	 * as a non-dispatch.  With no idle allowed CPU the task stays queued
-	 * (committing it to a busy CPU's local DSQ would make it wait out that
-	 * CPU's slice while another allowed CPU may go idle first) and the
-	 * auction runs on the first entry this CPU may run.
-	 *
-	 * Auction math is intentionally skipped here — the task was never a
-	 * legitimate candidate for the current core, so it never competed.
-	 * Routing to an idle peer is pure work conservation and does not
-	 * touch the budget.
-	 */
-	if (!bpf_cpumask_test_cpu((u32)cpu, p_head->cpus_ptr)) {
-		s32 dst = scx_bpf_pick_idle_cpu(p_head->cpus_ptr, 0);
-		if (dst >= 0) {
-			scx_bpf_dsq_move(&it, p_head,
-					 SCX_DSQ_LOCAL_ON | (u64)dst, 0);
-			scx_bpf_kick_cpu(dst, SCX_KICK_IDLE);
-			goto out;
-		}
-		p_head = NULL;
-		bpf_for(i, 0, SCAN_MAX) {
-			p = bpf_iter_scx_dsq_next(&it);
-			if (!p)
-				break;
-			if (bpf_cpumask_test_cpu((u32)cpu, p->cpus_ptr)) {
-				p_head = p;
-				break;
-			}
-		}
-		if (!p_head)
-			goto out;
-	}
-
-	p_top = p_head;
-	head_local = !tie_k || task_hint(p_head) == cpu;
-	bpf_for(i, 0, SCAN_MAX) {
-		p = bpf_iter_scx_dsq_next(&it);
-		if (!p)
-			break;
-		if (!bpf_cpumask_test_cpu((u32)cpu, p->cpus_ptr))
-			continue;
-		if (!head_local && i < tie_k &&
-		    p->scx.dsq_vtime == p_head->scx.dsq_vtime &&
-		    task_hint(p) == cpu) {
-			p_top = p;
-			p_runner = p_head;
-			stat_inc(STAT_TIE_LOCAL);
-			break;
-		}
-		if (!p_runner)
-			p_runner = p;
-		if (head_local || i + 1 >= tie_k ||
-		    p->scx.dsq_vtime != p_head->scx.dsq_vtime)
-			break;
-	}
-
-	t_top = get_task_ctx(p_top);
-	if (!t_top)
-		goto out;
-
-	bid = key_price(p_top->scx.dsq_vtime);
-	if (p_runner)
-		price = key_price(p_runner->scx.dsq_vtime);
-	if (price > bid)
-		price = bid;
-
-	/*
-	 * The tier DSQ is shared: another CPU may have taken p_top since the
-	 * iterator saw it, in which case the move fails and nothing is
-	 * charged.
-	 */
-	if (scx_bpf_dsq_move(&it, p_top, SCX_DSQ_LOCAL, 0)) {
-		budget_charge(t_top, price << BUDGET_SHIFT);
-		stat_inc(STAT_AUCTION_WIN);
-		dispatched = true;
-	}
-
-out:
-	bpf_iter_scx_dsq_destroy(&it);
-	return dispatched;
-}
-
-/*
- * Serve the oldest AGED task this CPU may run.  With @protect its slice can be
- * neither revoked nor claimed by wake_preempt.
- */
-static __always_inline bool
-serve_aged(s32 cpu, bool protect)
-{
-	struct task_struct *p;
-	bool served = false;
-
-	if (!scx_bpf_dsq_nr_queued(AUCTION_DSQ_AGED))
-		return false;
-
-	bpf_for_each(scx_dsq, p, AUCTION_DSQ_AGED, 0) {
-		struct auction_task_ctx *t;
-
-		if (!bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
-			continue;
-		if (!scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p, SCX_DSQ_LOCAL, 0))
-			continue;
-		t = get_task_ctx(p);
-		if (t)
-			t->aged = protect;
-		served = true;
-		break;
-	}
-	return served;
-}
-
-/*
- * Move every task that has waited in tier DSQ @dsq_id for longer than
- * CLUSTER_MAX_WAIT_NS to AGED, keyed by its original enqueue time.
- */
-static __always_inline void
-demote_expired(u64 dsq_id, u64 now)
-{
-	struct task_struct *p;
-
-	bpf_for_each(scx_dsq, p, dsq_id, 0) {
-		struct auction_task_ctx *t = get_task_ctx(p);
-		u64 at;
-
-		if (!t)
-			continue;
-		at = t->enq_at_ns;
-		if (!at || now <= at || now - at <= CLUSTER_MAX_WAIT_NS)
-			continue;
-		scx_bpf_dsq_move_set_vtime(BPF_FOR_EACH_ITER, at);
-		if (scx_bpf_dsq_move_vtime(BPF_FOR_EACH_ITER, p,
-					   AUCTION_DSQ_AGED, 0)) {
-			stat_inc(STAT_DEMOTE);
-			kick_for(p);
-		}
-	}
-}
-
-/* Rate-limited: one CPU scans every tier DSQ per AGE_SCAN_PERIOD_NS. */
-static __always_inline void
-age_tier_dsqs(u64 now, u32 nt)
-{
-	u64 last = age_scan_last;
-	u32 t;
-
-	if (now - last < AGE_SCAN_PERIOD_NS)
-		return;
-	if (__sync_val_compare_and_swap(&age_scan_last, last, now) != last)
-		return;
-
-	bpf_for(t, 0, nt)
-		demote_expired(tier_dsq(t), now);
-}
-
-static __always_inline bool
-head_bids_for(u64 dsq_id, s32 cpu)
-{
-	struct task_struct *head = __COMPAT_scx_bpf_dsq_peek(dsq_id);
-
-	return head && key_bids(head->scx.dsq_vtime) &&
-	       bpf_cpumask_test_cpu(cpu, head->cpus_ptr);
-}
-
-static __always_inline s32
-steal_tier(u32 t, u32 d, u32 nt, bool faster)
-{
-	if (faster)
-		return t >= d ? (s32)(t - d) : -1;
-	return t + d < nt ? (s32)(t + d) : -1;
-}
-
-/*
- * Free disposal across tiers: a CPU whose own tier DSQ holds no bid ≥ 0 serves
- * one from another tier DSQ (nearest tier first, faster before slower) before
- * any filler.  Against fillers its price is 0.
- */
-static __always_inline bool
-bid_elsewhere(s32 cpu, u32 t, u32 nt)
-{
-	u32 d;
-
-	bpf_for(d, 1, nt) {
-		s32 x;
-
-		x = steal_tier(t, d, nt, true);
-		if (x >= 0 && head_bids_for(tier_dsq(x), cpu) &&
-		    scx_bpf_dsq_move_to_local(tier_dsq(x), 0))
-			return true;
-		x = steal_tier(t, d, nt, false);
-		if (x >= 0 && head_bids_for(tier_dsq(x), cpu) &&
-		    scx_bpf_dsq_move_to_local(tier_dsq(x), 0))
-			return true;
-	}
-	return false;
-}
-
-/*
- * Incumbent continuation.  @prev has used up its slice but is still
- * runnable; it competes with the first task of this CPU's tier DSQ that
- * may run here, as if it were queued there.  If its bid is strictly higher, it
- * pays that task's bid, its slice is extended and it stays on the CPU
- * (cache-warm, no queue round-trip).
- * Ties go to the queue, so equal-φ tasks still round-robin; a task that
- * called sched_yield() always gives way.
- *
- * A kept task gets no ops.stopping/ops.running pair, so the run in progress is
- * accounted here: its bid must fall as the burst grows and the budget drains,
- * or one incumbent could hold the core indefinitely.  ops.stopping only adds
- * what runs after this.
- */
-static __always_inline bool
-keep_prev(struct task_struct *prev, s32 cpu, u64 dsq_id, u32 tier,
-	  const struct auction_ctx *gdata)
-{
-	struct auction_task_ctx *tp;
-	struct task_struct *head = NULL, *p;
-	u64 head_key, cost;
-	s64 phi, bid;
-	u32 seen = 0;
-
-	if (!prev || !(prev->scx.flags & SCX_TASK_QUEUED))
-		return false;
-
-	tp = get_task_ctx(prev);
-	if (!tp || tp->yielded)
-		return false;
-
-	head = __COMPAT_scx_bpf_dsq_peek(dsq_id);
-	if (!head)
-		return false;
-	if (!bpf_cpumask_test_cpu(cpu, head->cpus_ptr)) {
-		head = NULL;
-		bpf_for_each(scx_dsq, p, dsq_id, 0) {
-			if (bpf_cpumask_test_cpu(cpu, p->cpus_ptr)) {
-				head = p;
-				break;
-			}
-			if (++seen >= SCAN_MAX)
-				break;
-		}
-		if (!head)
-			return false;
-	}
-
-	head_key = head->scx.dsq_vtime;
-	if (tp->on_cpu)
-		account_run(prev, tp, gdata);
-	phi = phi_on(gdata, prev->scx.weight ?: 1, task_len_ns(tp), tier, &cost);
-	bid = bid_of(tp, phi, cost);
-	if (encode_phi(bid) >= head_key)
-		return false;
-
-	budget_charge(tp, key_price(head_key) << BUDGET_SHIFT);
-	prev->scx.slice = tier ? AUCTION_SLICE_E : AUCTION_SLICE_P;
-	return true;
+	cpu = scx_bpf_pick_idle_cpu(p->cpus_ptr, 0);
+	if (cpu >= 0)
+		scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
 }
 
 void
 BPF_STRUCT_OPS(auction_dispatch, s32 cpu, struct task_struct *prev)
 {
-	struct auction_ctx *gdata = get_ctx();
-	struct cpu_ctx *cc;
-	u32 nt, tier, d;
-	u64 self_dsq, now;
-	int attempt;
+	u64 pinned_key = best_key(CPU_DSQ(cpu), cpu);
+	u64 short_key  = best_key(SHORT_DSQ, cpu);
+	u64 long_key   = best_key(LONG_DSQ, cpu);
+	u64 first = pinned_key < short_key ? CPU_DSQ(cpu) : SHORT_DSQ, dsq = first;
+	u64 key = pinned_key < short_key ? pinned_key : short_key;
+	u64 now = scx_bpf_now(), prev_key;
+	bool contested = key < NO_KEY, turn;
+	struct cpu_ctx *c = cpu_ctx(cpu);
+	struct task_ctx *t;
 
-	if (!gdata)
+	if (!c)
+		return;
+	turn = long_key < now && now - c->turn_at >= to_time(TURN_PERIOD, cpu);
+	if (!contested || turn) {
+		key = long_key;
+		dsq = LONG_DSQ;
+	}
+	if (key >= NO_KEY)
 		return;
 
-	nt         = nr_tiers_of(gdata);
-	tier       = cpu_tier_clamped((u32)cpu, nt);
-	self_dsq   = tier_dsq(tier);
-
-	if (prev && (prev->scx.flags & SCX_TASK_QUEUED)) {
-		struct auction_task_ctx *tp = get_task_ctx(prev);
-
-		if (tp)
-			tp->aged = 0;
-	}
-
-	/*
-	 * Phase 0 — liveness.  Tasks that have waited CLUSTER_MAX_WAIT_NS in a
-	 * tier DSQ move to AGED, and the oldest gets the CPU: at most once per
-	 * AGED_PERIOD_NS on each CPU while there are bids ≥ 0, and ahead of any
-	 * filler otherwise.
-	 */
-	now = bpf_ktime_get_ns();
-	age_tier_dsqs(now, nt);
-	cc = get_cpu_ctx();
-	if (cc && now - cc->aged_at >= AGED_PERIOD_NS && serve_aged(cpu, true)) {
-		cc->aged_at = now;
-		stat_inc(STAT_AGED);
-		return;
-	}
-
-	if (!head_bids_for(self_dsq, cpu)) {
-		if (fd_dispatch && bid_elsewhere(cpu, tier, nt)) {
-			stat_inc(STAT_FD_SERVE);
-			return;
-		}
-		if (serve_aged(cpu, false)) {
-			stat_inc(STAT_AGED);
+	if (prev && (prev->scx.flags & SCX_TASK_QUEUED) &&
+	    (t = task_ctx(prev)) && !t->yielded) {
+		account(prev, t, c);
+		prev_key = requeue_key(prev, t, now);
+		if (prev_key < key && (dsq == LONG_DSQ || !is_hog(prev, t, t->burst_ns))) {
+			stat_inc(STAT_KEEP);
+			t->key          = prev_key;
+			t->stint_ns     = 0;
+			prev->scx.slice = to_time(slice_ns, cpu);
 			return;
 		}
 	}
 
-	/* Phase 0a — the incumbent defends its core against the queue head. */
-	if (keep_prev(prev, cpu, self_dsq, tier, gdata)) {
-		stat_inc(STAT_KEEP_PREV);
-		return;
-	}
-
-	/*
-	 * Phase 1 — auction on the local tier.  Run up to
-	 * DISPATCH_AUCTION_TRIES rounds: a round that redirects a pinned head
-	 * or loses its winner to another CPU does not dispatch.  Fast-path: when there
-	 * is at most one queued task the auction is degenerate (no runner-up)
-	 * — short-circuit via move_to_local, saving an iter alloc + destroy
-	 * round-trip.  move_to_local silently skips a task this CPU may not
-	 * run; the auction round's affinity guard then redirects it.
-	 */
-	{
-		u64 nr = scx_bpf_dsq_nr_queued(self_dsq);
-
-		if (nr == 1 && scx_bpf_dsq_move_to_local(self_dsq, 0))
-			return;
-		if (nr >= 1) {
-			bpf_for(attempt, 0, DISPATCH_AUCTION_TRIES) {
-				if (!scx_bpf_dsq_nr_queued(self_dsq))
-					break;
-				if (auction_try_round(self_dsq, cpu))
-					return;
-			}
-			/*
-			 * No round dispatched.  Do not
-			 * leave this CPU idle while its own tier still has a
-			 * task it may run (e.g. one pinned here, queued behind
-			 * tasks pinned elsewhere): take the best such task.
-			 */
-			if (scx_bpf_dsq_nr_queued(self_dsq) &&
-			    scx_bpf_dsq_move_to_local(self_dsq, 0))
-				return;
+	if (contested && turn)
+		c->turn_at = now;
+	if (scx_bpf_dsq_move_to_local(dsq, 0)) {
+		if (contested && turn) {
+			stat_inc(STAT_TURN);
+			c->hold = now + TURN_RUN;
 		}
+		return;
 	}
-
-	/*
-	 * Phase 2 — cross-tier steal (theory §2.4 work-conservation: an
-	 * unused quantum is lost forever), nearest tier first, faster before
-	 * slower.  move_to_local skips tasks incompatible with the calling CPU's
-	 * affinity automatically.
-	 */
-	bpf_for(d, 1, nt) {
-		s32 x = steal_tier(tier, d, nt, true);
-
-		if (x >= 0 && scx_bpf_dsq_move_to_local(tier_dsq(x), 0)) {
-			stat_inc(STAT_STEAL);
-			return;
-		}
-		x = steal_tier(tier, d, nt, false);
-		if (x >= 0 && scx_bpf_dsq_move_to_local(tier_dsq(x), 0)) {
-			stat_inc(STAT_STEAL);
-			return;
-		}
-	}
-}
-
-static __always_inline bool
-claim_bid(struct task_struct *p, u64 now)
-{
-	struct auction_task_ctx *t = get_task_ctx(p);
-	u64 last;
-
-	if (!t)
-		return false;
-	last = t->revoke_claim_ns;
-	if (last && (s64)(now - last) < (s64)(2 * revoke_min_ns))
-		return false;
-	return __sync_val_compare_and_swap(&t->revoke_claim_ns, last, now) == last;
-}
-
-static __always_inline bool
-claim_in_tier(u64 dsq_id, s32 cpu, u64 now)
-{
-	struct task_struct *p;
-	u32 seen = 0;
-
-	bpf_for_each(scx_dsq, p, dsq_id, 0) {
-		if (!key_bids(p->scx.dsq_vtime) || ++seen > SCAN_MAX)
-			break;
-		if (bpf_cpumask_test_cpu(cpu, p->cpus_ptr) && claim_bid(p, now))
-			return true;
-	}
-	return false;
-}
-
-static __always_inline bool
-claim_waiting_bid(s32 cpu, u32 t, u32 nt, u64 now)
-{
-	u32 d;
-
-	if (claim_in_tier(tier_dsq(t), cpu, now))
-		return true;
-	if (!fd_dispatch)
-		return false;
-
-	bpf_for(d, 1, nt) {
-		s32 x = steal_tier(t, d, nt, true);
-
-		if (x >= 0 && claim_in_tier(tier_dsq(x), cpu, now))
-			return true;
-		x = steal_tier(t, d, nt, false);
-		if (x >= 0 && claim_in_tier(tier_dsq(x), cpu, now))
-			return true;
-	}
-
-	return false;
-}
-
-/*
- * Revocable φ ≤ 0 allocations.  A running task whose live φ on this tier
- * has fallen to ≤ 0 adds no welfare (free disposal); once it has held the
- * core for revoke_min_ns, and a bid ≥ 0 that this CPU's dispatch would
- * serve is waiting, its slice ends at this tick.  φ > 0 tasks are never
- * revoked, so contracts between positive bidders stay atomic.
- */
-void
-BPF_STRUCT_OPS(auction_tick, struct task_struct *p)
-{
-	struct auction_ctx *gdata;
-	struct auction_task_ctx *tctx;
-	u64 exec, ran;
-	u32 nt, tier;
-	s32 cpu;
-	s64 phi;
-
-	if (cpuperf_mode == CPUPERF_UTIL)
-		cpuperf_update(bpf_get_smp_processor_id(), bpf_ktime_get_ns());
-
-	if (!revoke_neg || !p->scx.slice)
-		return;
-
-	gdata = get_ctx();
-	tctx  = get_task_ctx(p);
-	if (!gdata || !tctx || !tctx->on_cpu || tctx->aged)
-		return;
-
-	exec = p->se.sum_exec_runtime;
-	ran  = exec > tctx->exec_at_run ? exec - tctx->exec_at_run : 0;
-	if (ran < revoke_min_ns)
-		return;
-
-	nt   = nr_tiers_of(gdata);
-	cpu  = scx_bpf_task_cpu(p);
-	tier = cpu_tier_clamped((u32)cpu, nt);
-	if (tctx->burst_ns + ran < revoke_hog_ns &&
-	    phi_on(gdata, tctx->weight_cached ?: 1, tctx->len_est_ns, tier,
-		   NULL) > 0)
-		return;
-	phi  = phi_on(gdata, tctx->weight_cached ?: 1,
-		      len_with_burst(tctx, tctx->burst_ns + ran), tier, NULL);
-	if (phi > 0)
-		return;
-
-	if (!claim_waiting_bid(cpu, tier, nt, bpf_ktime_get_ns()))
-		return;
-
-	scx_bpf_task_set_slice(p, 0);
-	stat_inc(STAT_REVOKE);
+	if (!scx_bpf_dsq_move_to_local(first, 0) &&
+	    !scx_bpf_dsq_move_to_local(first == SHORT_DSQ ? CPU_DSQ(cpu) : SHORT_DSQ, 0))
+		scx_bpf_dsq_move_to_local(LONG_DSQ, 0);
 }
 
 void
 BPF_STRUCT_OPS(auction_running, struct task_struct *p)
 {
-	struct auction_ctx *gdata = get_ctx();
-	struct auction_task_ctx *tctx = get_task_ctx(p);
-	u64 now = bpf_ktime_get_ns();
+	s32 cpu = scx_bpf_task_cpu(p);
+	u64 now = scx_bpf_now(), *at = claim_slot(cpu);
+	struct cpu_ctx *c = cpu_ctx(cpu);
+	struct task_ctx *t = task_ctx(p);
 
-	if (cpuperf_mode == CPUPERF_UTIL) {
-		struct cpu_ctx *cc = get_cpu_ctx();
-
-		if (cc)
-			cc->run_at = now;
-	}
-
-	if (!tctx) {
-		set_cpu_hog_at(0);
+	if (!c || !t || !at)
 		return;
+	if (p->scx.slice == SCX_SLICE_DFL) {
+		p->scx.slice = to_time(t->slept || t->burst_ns ? slice_ns : TRIAL_SLICE, cpu);
+		t->stint_ns  = 0;
+		if (t->key < now)
+			t->key = now;
+		if (c->hold < now + MIN_RUN)
+			c->hold = now + MIN_RUN;
 	}
+	t->exec_at  = p->se.sum_exec_runtime;
+	t->claim_at = 0;
+	t->queued   = 0;
+	t->yielded  = 0;
+	if (is_hog(p, t, t->burst_ns))
+		*at = now > c->hold ? now : c->hold;
+}
 
-	/* Wake-ups placed by select_cpu skip ops.enqueue; credit them here. */
-	budget_replenish(tctx, now);
+static __always_inline void
+update_perf(struct cpu_ctx *c, s32 cpu, u64 ran, u64 now)
+{
+	u64 dt = now - c->perf_at, util;
 
-	tctx->exec_at_run = p->se.sum_exec_runtime;
-	tctx->revoke_claim_ns = 0;
-	tctx->ran_tier    = cpu_tier_clamped((u32)scx_bpf_task_cpu(p),
-					     nr_tiers_of(gdata));
-	tctx->on_cpu      = 1;
-	tctx->yielded     = 0;
+	if (dt < PERF_PERIOD)
+		return;
+	util = (c->busy_ns + ran) * SCX_CPUPERF_ONE / dt;
+	if (dt < 4 * PERF_PERIOD)
+		scx_bpf_cpuperf_set(cpu, util * 4 < SCX_CPUPERF_ONE * 3 ? util :
+				    SCX_CPUPERF_ONE);
+	c->busy_ns = -ran;
+	c->perf_at = now;
+}
 
-	set_cpu_hog_at(gdata ? hog_at_ns(gdata, tctx, p->scx.weight ?: 1,
-					 tctx->ran_tier, now) : 0);
+void
+BPF_STRUCT_OPS(auction_tick, struct task_struct *p)
+{
+	s32 cpu = scx_bpf_task_cpu(p);
+	u64 now = scx_bpf_now(), ran, *at = claim_slot(cpu);
+	struct cpu_ctx *c = cpu_ctx(cpu);
+	struct task_ctx *t = task_ctx(p);
+
+	if (!c || !t || !at)
+		return;
+	ran = ran_since(p, t);
+	if (cpuperf_util)
+		update_perf(c, cpu, ran, now);
+	if (!*at && is_hog(p, t, t->burst_ns + to_work(ran, cpu)))
+		*at = now;
+	if (*at && now >= *at &&
+	    (claim_waiter(CPU_DSQ(cpu), cpu, now) || claim_waiter(SHORT_DSQ, cpu, now))) {
+		stat_inc(STAT_REVOKE);
+		scx_bpf_task_set_slice(p, 0);
+	}
 }
 
 void
 BPF_STRUCT_OPS(auction_stopping, struct task_struct *p, bool runnable)
 {
-	struct auction_task_ctx *tctx = get_task_ctx(p);
+	s32 cpu = scx_bpf_task_cpu(p);
+	struct cpu_ctx *c = cpu_ctx(cpu);
+	struct task_ctx *t = task_ctx(p);
+	u64 *at = claim_slot(cpu);
 
-	set_cpu_hog_at(0);
-
-	if (cpuperf_mode == CPUPERF_UTIL) {
-		struct cpu_ctx *cc = get_cpu_ctx();
-		u64 now = bpf_ktime_get_ns();
-
-		if (cc && cc->run_at && now > cc->run_at)
-			cc->busy_ns += now - cc->run_at;
-		if (cc)
-			cc->run_at = 0;
-	}
-
-	if (!tctx)
+	if (!c || !t || !at)
 		return;
-
-	if (tctx->on_cpu) {
-		account_run(p, tctx, get_ctx());
-		tctx->on_cpu = 0;
-	}
-	tctx->ran  = 1;
-	tctx->aged = 0;
+	if (*at)
+		*at = 0;
+	account(p, t, c);
 }
 
-/*
- * l_i is the length of a CPU burst: runtime accumulated from wake-up to the
- * next sleep, across any number of preemptions.  Only a completed burst
- * feeds the EWMA, l̂ ← (7·l̂ + min(burst, L)) / 8 (α = 1/8 — same as s4); an
- * ongoing one is visible through task_len_ns().
- *
- * Keyed on SCX_DEQ_SLEEP rather than ops.stopping(runnable=false), which
- * also fires when a running task is dequeued for a property change
- * (affinity, nice, …) and immediately re-enqueued.  ops.stopping, and with
- * it the final account_run(), runs before this.
- */
 void
 BPF_STRUCT_OPS(auction_quiescent, struct task_struct *p, u64 deq_flags)
 {
-	struct auction_task_ctx *tctx;
-	u64 burst;
+	struct task_ctx *t;
+	u64 *est;
 
-	if (!(deq_flags & SCX_DEQ_SLEEP))
+	if (!(deq_flags & SCX_DEQ_SLEEP) || !(t = task_ctx(p)))
 		return;
-
-	tctx = get_task_ctx(p);
-	if (!tctx)
-		return;
-
-	burst = tctx->burst_ns < LEN_CAP_NS ? tctx->burst_ns : LEN_CAP_NS;
-	tctx->len_est_ns     = (tctx->len_est_ns * 7 + burst) >> 3;
-	tctx->burst_ns       = 0;
-	tctx->sleep_start_ns = bpf_ktime_get_ns();
+	est  = &t->est_ns[t->phase & 1];
+	*est = *est - *est / 8 + t->burst_ns / 8;
+	t->phase    = t->burst_ns >= TINY;
+	t->burst_ns = 0;
+	t->stint_ns = 0;
+	t->slept    = 1;
 }
 
-/*
- * sched_yield(): with ops.yield implemented the kernel no longer zeroes the
- * slice itself.  Do that, and flag the task so keep_prev() does not hand
- * the CPU straight back to it.  yield_to() (@to != NULL) is not supported.
- */
+void
+BPF_STRUCT_OPS(auction_update_idle, s32 cpu, bool idle)
+{
+	if (idle && (best_key(CPU_DSQ(cpu), cpu) < NO_KEY ||
+		     best_key(SHORT_DSQ, cpu) < NO_KEY ||
+		     best_key(LONG_DSQ, cpu) < NO_KEY))
+		scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+}
+
 bool
 BPF_STRUCT_OPS(auction_yield, struct task_struct *from, struct task_struct *to)
 {
-	struct auction_task_ctx *tctx;
+	struct task_ctx *t = to ? NULL : task_ctx(from);
 
-	if (to)
-		return false;
-
-	tctx = get_task_ctx(from);
-	if (tctx)
-		tctx->yielded = 1;
-	from->scx.slice = 0;
+	if (t) {
+		t->yielded = 1;
+		from->scx.slice = 0;
+	}
 	return false;
 }
 
 s32
-BPF_STRUCT_OPS(auction_set_weight, struct task_struct *p, u32 new_weight)
-{
-	struct auction_task_ctx *tctx = get_task_ctx(p);
-
-	if (!tctx)
-		return 0;
-	if (!new_weight)
-		new_weight = 1;
-
-	/*
-	 * Proportionally scale the residual budget so a re-nice neither
-	 * strips credit nor refills a drained bucket.
-	 */
-	if (tctx->weight_cached)
-		tctx->budget = tctx->budget * new_weight / tctx->weight_cached;
-	else
-		tctx->budget = budget_cap(new_weight);
-	if (tctx->budget > budget_cap(new_weight))
-		tctx->budget = budget_cap(new_weight);
-	tctx->weight_cached = new_weight;
-	return 0;
-}
-
-/*
- * Allocate per-task storage where failure can be reported: ops.init_task
- * may sleep and its error aborts the fork / scheduler load cleanly, while
- * an allocation failure on a hot path would lose the task.
- */
-s32
 BPF_STRUCT_OPS_SLEEPABLE(auction_init_task, struct task_struct *p,
 			 struct scx_init_task_args *args)
 {
-	if (!bpf_task_storage_get(&task_ctx_map, p, 0,
-				  BPF_LOCAL_STORAGE_GET_F_CREATE))
-		return -ENOMEM;
-	return 0;
+	return bpf_task_storage_get(&task_ctxs, p, 0,
+				    BPF_LOCAL_STORAGE_GET_F_CREATE) ? 0 : -ENOMEM;
 }
 
-/*
- * (Re)entering sched_ext: reset the auction state.  Storage is kept across
- * disable/enable cycles (e.g. SCHED_FIFO and back) and freed with the task.
- */
 void
 BPF_STRUCT_OPS(auction_enable, struct task_struct *p)
 {
-	struct auction_task_ctx *tctx = get_task_ctx(p);
-	u32 weight;
+	struct task_ctx *t = task_ctx(p);
 
-	if (!tctx)
-		return;
-
-	weight = p->scx.weight ?: 1;
-	tctx->weight_cached  = weight;
-	tctx->budget         = budget_cap(weight);          /* fully funded at admission */
-	tctx->len_est_ns     = neutral_prior ? 0 : QUANTUM;
-	tctx->burst_ns       = 0;
-	tctx->sleep_start_ns = 0;
-	tctx->exec_at_run    = 0;
-	tctx->wake_prev_cpu  = -1;
-	tctx->wake_hint      = -1;
-	tctx->revoke_claim_ns = 0;
-	tctx->aged           = 0;
-	tctx->enq_at_ns      = 0;
-	tctx->ran_tier       = 0;
-	tctx->on_cpu         = 0;
-	tctx->ran            = 0;
-	tctx->yielded        = 0;
+	if (t)
+		*t = (struct task_ctx){ .prev_cpu = -1 };
 }
 
 static __always_inline s32
-init_tier_masks(void)
+init_tier(u32 tier)
 {
-	u32 n = nr_cpu_bound();
-	u32 t;
+	struct bpf_cpumask *mask = bpf_cpumask_create();
+	struct tier_mask *m;
+	u32 i;
 
-	bpf_for(t, 0, MAX_TIERS) {
-		struct bpf_cpumask *m = bpf_cpumask_create();
-		struct tier_mask_val *v;
-		u32 key = t;
-		s32 c;
-
-		if (!m)
-			return -ENOMEM;
-		bpf_for(c, 0, n)
-			if (cpu_tier((u32)c) == t)
-				bpf_cpumask_set_cpu((u32)c, m);
-		v = bpf_map_lookup_elem(&tier_masks, &key);
-		if (!v) {
-			bpf_cpumask_release(m);
-			return -ENOENT;
-		}
-		m = bpf_kptr_xchg(&v->mask, m);
-		if (m)
-			bpf_cpumask_release(m);
-	}
-	return 0;
+	if (!mask)
+		return -ENOMEM;
+	bpf_for(i, 0, nr_ranked)
+		if (i < MAX_CPUS && tier_of(cpu_rank[i]) == tier)
+			bpf_cpumask_set_cpu(cpu_rank[i], mask);
+	m = bpf_map_lookup_elem(&tier_masks, &tier);
+	if (m)
+		mask = bpf_kptr_xchg(&m->mask, mask);
+	if (mask)
+		bpf_cpumask_release(mask);
+	return m ? 0 : -ENOENT;
 }
 
 s32
 BPF_STRUCT_OPS_SLEEPABLE(auction_init)
 {
-	struct auction_ctx *gdata = get_ctx();
-	s32 ret;
-	u32 t;
+	s32 ret = scx_bpf_create_dsq(SHORT_DSQ, -1) ?: scx_bpf_create_dsq(LONG_DSQ, -1);
+	u32 i;
 
-	ret = init_tier_masks();
-	if (ret)
-		return ret;
-
-	if (gdata) {
-		if (!gdata->nr_tiers)
-			gdata->nr_tiers = 1;
-		if (!gdata->tier_cap[0])
-			gdata->tier_cap[0] = CAPACITY_SCALE;
-		if (!gdata->tier_cost[0])
-			gdata->tier_cost[0] = C_P_DEF;
-	}
-
-	bpf_for(t, 0, MAX_TIERS) {
-		ret = scx_bpf_create_dsq(tier_dsq(t), -1);
-		if (ret)
-			return ret;
-	}
-	return scx_bpf_create_dsq(AUCTION_DSQ_AGED, -1);
+	bpf_for(i, 0, nr_tiers)
+		ret = ret ?: init_tier(i);
+	bpf_for(i, 0, scx_bpf_nr_cpu_ids())
+		ret = ret ?: scx_bpf_create_dsq(CPU_DSQ(i), -1);
+	return ret;
 }
 
 void
@@ -1871,17 +638,18 @@ BPF_STRUCT_OPS(auction_exit, struct scx_exit_info *ei)
 }
 
 SCX_OPS_DEFINE(auction_ops,
-	       .select_cpu = (void *)auction_select_cpu,
-	       .enqueue    = (void *)auction_enqueue,
-	       .dispatch   = (void *)auction_dispatch,
-	       .tick       = (void *)auction_tick,
-	       .running    = (void *)auction_running,
-	       .stopping   = (void *)auction_stopping,
-	       .quiescent  = (void *)auction_quiescent,
-	       .yield      = (void *)auction_yield,
-	       .set_weight = (void *)auction_set_weight,
-	       .init_task  = (void *)auction_init_task,
-	       .enable     = (void *)auction_enable,
-	       .init       = (void *)auction_init,
-	       .exit       = (void *)auction_exit,
-	       .name       = "scx_A1349");
+	       .select_cpu  = (void *)auction_select_cpu,
+	       .enqueue     = (void *)auction_enqueue,
+	       .dispatch    = (void *)auction_dispatch,
+	       .running     = (void *)auction_running,
+	       .tick        = (void *)auction_tick,
+	       .stopping    = (void *)auction_stopping,
+	       .quiescent   = (void *)auction_quiescent,
+	       .update_idle = (void *)auction_update_idle,
+	       .yield       = (void *)auction_yield,
+	       .init_task   = (void *)auction_init_task,
+	       .enable      = (void *)auction_enable,
+	       .init        = (void *)auction_init,
+	       .exit        = (void *)auction_exit,
+	       .flags       = SCX_OPS_KEEP_BUILTIN_IDLE,
+	       .name        = "scx_A1349");

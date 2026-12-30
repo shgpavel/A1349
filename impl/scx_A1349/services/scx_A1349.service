@@ -3,7 +3,7 @@ Description=scx_A1349 sched_ext scheduler
 Documentation=https://github.com/shgpavel/A1349
 ConditionPathIsDirectory=/sys/kernel/sched_ext
 Conflicts=scx.service scx_loader.service
-StartLimitIntervalSec=60
+StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]

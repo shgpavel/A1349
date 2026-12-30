@@ -1,162 +1,68 @@
-/* SPDX-License-Identifier: GPL-2.0
- *
- * scx_A1349 — userspace agent for the pure-auction VCG scheduler (A1349 s4+).
- *
- * Responsibilities:
- *   1. Discover the CPU topology (topology.c): per-CPU capacities, grouped
- *      into up to MAX_TIERS capacity tiers, tier 0 the fastest.
- *   2. Auto-derive c_κ = c_P · η_κ / η_0 so γ_κ = σ_κ unless the operator
- *      overrides the slowest tier's cost via -e.
- *   3. Periodic topology check.  A change re-attaches the scheduler with
- *      fresh maps, as does CPU hotplug (the kernel ejects the scheduler
- *      with a restart request).
- *   4. Notice when the kernel ejects the scheduler (watchdog, runtime
- *      error), print the reason and exit non-zero.
- */
-
+/* SPDX-License-Identifier: GPL-2.0 */
 #include <bpf/bpf.h>
 #include <scx/common.h>
+#include <errno.h>
+#include <getopt.h>
 #include <signal.h>
-#include <libgen.h>
-#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <errno.h>
-#include <getopt.h>
+#include <unistd.h>
 
 #include "scx_A1349.h"
 #include "topology.h"
 #include "scx_A1349.bpf.skel.h"
 
-static volatile int exit_req;
+#define EXIT_KIND_ERROR	1024
+
+struct knob {
+	const char *name;
+	__u32 val, min, max;
+	const char *help;
+};
+
+enum knob_id {
+	K_SLICE_US,
+	K_KAPPA,
+	K_CPUPERF_UTIL,
+	K_TIER_GAP_PCT,
+	K_MAX_TIERS,
+	K_NR,
+};
+
+static struct knob knobs[K_NR] = {
+	[K_SLICE_US]     = { "slice-us", 20000, 2000, 500000, "slice on the fastest tier; slower tiers get the same work" },
+	[K_KAPPA]        = { "kappa", 5, 0, 1000, "wait charged per unit of CPU time at nice 0" },
+	[K_CPUPERF_UTIL] = { "cpuperf-util", 0, 0, 1, "1 = set CPU performance from utilisation, 0 = leave it at maximum" },
+	[K_TIER_GAP_PCT] = { "tier-gap-pct", 90, 1, 100, "capacity gap that separates tiers" },
+	[K_MAX_TIERS]    = { "max-tiers", MAX_TIERS, 1, MAX_TIERS, "most capacity tiers" },
+};
+
+static const char *const stat_names[STAT_NR] = {
+#define X(id, name) [STAT_##id] = name,
+	AUCTION_STATS(X)
+#undef X
+};
+
+static volatile sig_atomic_t exit_req;
 
 static void
-sigint_handler(int dummy)
+on_signal(int sig)
 {
-	(void)dummy;
+	(void)sig;
 	exit_req = 1;
 }
 
-static const char *const stat_names[STAT_NR] = {
-	[STAT_ENQ_T0]       = "enq_p",
-	[STAT_ENQ_T1]       = "enq_e",
-	[STAT_ENQ_T2]       = "enq_t2",
-	[STAT_ENQ_T3]       = "enq_t3",
-	[STAT_CAPPED]       = "capped",
-	[STAT_SPILL]        = "spill",
-	[STAT_PIN]          = "pin",
-	[STAT_DIRECT_IDLE]  = "direct_idle",
-	[STAT_AUCTION_WIN]  = "auction_win",
-	[STAT_KEEP_PREV]    = "keep_prev",
-	[STAT_STEAL]        = "steal",
-	[STAT_AGED]         = "aged",
-	[STAT_DEMOTE]       = "demote",
-	[STAT_NO_CTX]       = "no_ctx",
-	[STAT_REVOKE]       = "revoke",
-	[STAT_FD_SERVE]     = "fd_serve",
-	[STAT_TIE_LOCAL]    = "tie_local",
-	[STAT_SYNC_HANDOFF] = "sync_handoff",
-	[STAT_PREEMPT]      = "preempt",
-};
-
-static __u32
-tier_cost(const struct a1349_topo *t, int k, __u32 cost_p, __u32 cost_e,
-	  bool cost_e_user)
-{
-	__u64 c;
-
-	if (!k)
-		return cost_p;
-	if (cost_e_user && k == t->nr_tiers - 1)
-		return cost_e;
-	c = (__u64)cost_p * t->tier_cap[k] / (t->tier_cap[0] ?: 1);
-	return c ? (__u32)c : 1;
-}
-
-/*
- * Write the topology into the BPF maps: cpu_capacity / cpu_tier_map for
- * every online CPU, the capacity-ordered cpu_rank list and global_data.
- * Offline CPUs keep capacity 0, which the BPF side reads as unknown.
- */
-static int
-apply_topology(struct scx_A1349 *skel, const struct a1349_topo *t,
-	       __u32 cost_p, __u32 cost_e, bool cost_e_user)
-{
-	int cap_fd  = bpf_map__fd(skel->maps.cpu_capacity);
-	int tier_fd = bpf_map__fd(skel->maps.cpu_tier_map);
-	int rank_fd = bpf_map__fd(skel->maps.cpu_rank);
-	int gmap_fd = bpf_map__fd(skel->maps.global_data);
-	struct auction_ctx ctx = {};
-	__u32 gkey = 0;
-
-	for (int c = 0; c < t->nr_cpus && c < (int)MAX_CPUS; c++) {
-		__u32 key = (__u32)c;
-		__u32 cap = t->online[c] ? t->cap[c] : 0;
-		__u8 tier = t->online[c] ? t->tier[c] : 0;
-
-		if (bpf_map_update_elem(cap_fd, &key, &cap, BPF_ANY) ||
-		    bpf_map_update_elem(tier_fd, &key, &tier, BPF_ANY))
-			return -1;
-	}
-	for (int i = 0; i < t->nr_ranked && i < (int)MAX_CPUS; i++) {
-		__u32 key = (__u32)i;
-		__u32 cpu = (__u32)t->rank[i];
-
-		if (bpf_map_update_elem(rank_fd, &key, &cpu, BPF_ANY))
-			return -1;
-	}
-
-	ctx.nr_tiers  = (__u32)t->nr_tiers;
-	ctx.nr_ranked = (__u32)t->nr_ranked;
-	for (int k = 0; k < t->nr_tiers && k < (int)MAX_TIERS; k++) {
-		ctx.tier_cap[k]  = t->tier_cap[k];
-		ctx.tier_cost[k] = tier_cost(t, k, cost_p, cost_e, cost_e_user);
-		ctx.tier_cpus[k] = t->tier_cnt[k];
-	}
-	return bpf_map_update_elem(gmap_fd, &gkey, &ctx, BPF_ANY);
-}
-
 static void
-print_topology(const struct a1349_topo *t, __u32 cost_p, __u32 cost_e,
-	       bool cost_e_user)
+print_stats(struct scx_A1349 *skel)
 {
-	int last = t->nr_tiers - 1;
-	__u32 slower = 0;
-	double sigma;
-
-	for (int k = 1; k < t->nr_tiers; k++)
-		slower += t->tier_cnt[k];
-	sigma = t->tier_cap[last] ? (double)t->tier_cap[0] / t->tier_cap[last]
-				  : 1.0;
-	printf("scx_A1349: max_cap=%u min_cap=%u sigma=%.3f "
-	       "cost_p=%u cost_e=%u p_cores=%u e_cores=%u (%s, %s)\n",
-	       t->tier_cap[0], t->tier_cap[last], sigma, cost_p,
-	       tier_cost(t, last, cost_p, cost_e, cost_e_user),
-	       t->tier_cnt[0], slower,
-	       t->nr_tiers > 1 ? "heterogeneous" : "homogeneous", t->source);
-	for (int k = 0; k < t->nr_tiers; k++)
-		printf("scx_A1349: tier%d cap=%u cost=%u cpus=%u\n", k,
-		       t->tier_cap[k], tier_cost(t, k, cost_p, cost_e, cost_e_user),
-		       t->tier_cnt[k]);
-	a1349_topo_print(t, stdout);
-}
-
-/* Sum the per-CPU stats map and print one line. */
-static void
-print_stats(struct scx_A1349 *skel, int nr_tiers)
-{
-	int fd = bpf_map__fd(skel->maps.stats);
-	int ncpu = libbpf_num_possible_cpus();
+	int fd = bpf_map__fd(skel->maps.stats), ncpu = libbpf_num_possible_cpus();
 	__u64 vals[ncpu > 0 ? ncpu : 1];
 
 	printf("scx_A1349 stats:");
 	for (__u32 i = 0; i < STAT_NR; i++) {
 		__u64 sum = 0;
 
-		if ((i == STAT_ENQ_T2 && nr_tiers < 3) ||
-		    (i == STAT_ENQ_T3 && nr_tiers < 4))
-			continue;
 		if (ncpu > 0 && !bpf_map_lookup_elem(fd, &i, vals))
 			for (int c = 0; c < ncpu; c++)
 				sum += vals[c];
@@ -166,498 +72,159 @@ print_stats(struct scx_A1349 *skel, int nr_tiers)
 	fflush(stdout);
 }
 
+static void
+print_config(const struct a1349_topo *t)
+{
+	printf("scx_A1349: %s, %s\n",
+	       t->nr_tiers > 1 ? "heterogeneous" : "homogeneous", t->source);
+	for (int k = 0; k < t->nr_tiers; k++)
+		printf("scx_A1349: tier%d cap=%u cpus=%u\n", k, t->tier_cap[k],
+		       t->tier_cnt[k]);
+	a1349_topo_print(t, stdout);
+	printf("scx_A1349:");
+	for (int i = 0; i < K_NR; i++)
+		printf(" %s=%u", knobs[i].name, knobs[i].val);
+	printf("\n");
+	fflush(stdout);
+}
+
+static void
+configure(struct scx_A1349 *skel, const struct a1349_topo *t)
+{
+	skel->rodata->slice_ns     = (__u64)knobs[K_SLICE_US].val * 1000;
+	skel->rodata->kappa        = knobs[K_KAPPA].val;
+	skel->rodata->cpuperf_util = knobs[K_CPUPERF_UTIL].val;
+	skel->rodata->nr_tiers     = t->nr_tiers;
+	skel->rodata->nr_ranked    = t->nr_ranked;
+	for (int k = 0; k < t->nr_tiers; k++)
+		skel->rodata->tier_speed[k] =
+			(__u64)t->tier_cap[k] * SPEED_ONE / t->tier_cap[0] ?: 1;
+	for (int i = 0; i < t->nr_ranked; i++) {
+		skel->rodata->cpu_rank[i]           = t->rank[i];
+		skel->rodata->cpu_tiers[t->rank[i]] = t->tier[t->rank[i]];
+	}
+}
+
+static void
+usage(const char *prog)
+{
+	fprintf(stderr, "Usage: %s [-v] [-h] [--topology] [--cpu-cap SPEC] [--KNOB N]\n\n"
+		"  -v               print event counters every 5 s (always on exit)\n"
+		"  --topology       print the detected topology and exit\n"
+		"  --cpu-cap SPEC   override CPU capacities: LIST=CAP[,LIST=CAP]\n", prog);
+	for (int i = 0; i < K_NR; i++)
+		fprintf(stderr, "  --%-15s%s (%u, %u-%u)\n", knobs[i].name,
+			knobs[i].help, knobs[i].val, knobs[i].min, knobs[i].max);
+}
+
 static bool
-parse_u32(const char *s, __u32 *out)
+parse_knob(struct knob *k, const char *s)
 {
 	char *end;
 	unsigned long v;
 
 	errno = 0;
 	v = strtoul(s, &end, 0);
-	if (errno || end == s || *end || v > UINT32_MAX)
+	if (errno || end == s || *end || v < k->min || v > k->max) {
+		fprintf(stderr, "Error: --%s needs %u-%u, got '%s'\n", k->name,
+			k->min, k->max, s);
 		return false;
-	*out = (__u32)v;
+	}
+	k->val = v;
 	return true;
-}
-
-enum {
-	OPT_SLICE_US = 256,
-	OPT_SLICE_E_PCT,
-	OPT_QUANTUM_US,
-	OPT_BUDGET_MUL,
-	OPT_REPLENISH_DIV,
-	OPT_CLUSTER_WAIT,
-	OPT_IDLE_PICK,
-	OPT_REVOKE,
-	OPT_REVOKE_MIN_US,
-	OPT_FD_DISPATCH,
-	OPT_TIE_K,
-	OPT_NEUTRAL_PRIOR,
-	OPT_CPUPERF,
-	OPT_CPU_CAP,
-	OPT_TIER_GAP,
-	OPT_MAX_TIERS,
-	OPT_TOPOLOGY,
-	OPT_SYNC_LOCAL,
-	OPT_SYNC_WAIT_US,
-	OPT_REVOKE_HOG_US,
-	OPT_WAKE_PREEMPT,
-	OPT_HOG_SLICES,
-	OPT_HOG_MIN_RUN_US,
-};
-
-static const struct option long_opts[] = {
-	{ "slice-us",      required_argument, NULL, OPT_SLICE_US },
-	{ "slice-e-pct",   required_argument, NULL, OPT_SLICE_E_PCT },
-	{ "quantum-us",    required_argument, NULL, OPT_QUANTUM_US },
-	{ "budget-mul",    required_argument, NULL, OPT_BUDGET_MUL },
-	{ "replenish-div", required_argument, NULL, OPT_REPLENISH_DIV },
-	{ "cluster-wait",  required_argument, NULL, OPT_CLUSTER_WAIT },
-	{ "idle-pick",     required_argument, NULL, OPT_IDLE_PICK },
-	{ "revoke",        required_argument, NULL, OPT_REVOKE },
-	{ "revoke-min-us", required_argument, NULL, OPT_REVOKE_MIN_US },
-	{ "fd-dispatch",   required_argument, NULL, OPT_FD_DISPATCH },
-	{ "tie-k",         required_argument, NULL, OPT_TIE_K },
-	{ "neutral-prior", required_argument, NULL, OPT_NEUTRAL_PRIOR },
-	{ "cpuperf",       required_argument, NULL, OPT_CPUPERF },
-	{ "cpu-cap",       required_argument, NULL, OPT_CPU_CAP },
-	{ "tier-gap-pct",  required_argument, NULL, OPT_TIER_GAP },
-	{ "max-tiers",     required_argument, NULL, OPT_MAX_TIERS },
-	{ "topology",      no_argument,       NULL, OPT_TOPOLOGY },
-	{ "sync-local",    required_argument, NULL, OPT_SYNC_LOCAL },
-	{ "sync-wait-us",  required_argument, NULL, OPT_SYNC_WAIT_US },
-	{ "revoke-hog-us", required_argument, NULL, OPT_REVOKE_HOG_US },
-	{ "wake-preempt",  required_argument, NULL, OPT_WAKE_PREEMPT },
-	{ "hog-slices",    required_argument, NULL, OPT_HOG_SLICES },
-	{ "hog-min-run-us", required_argument, NULL, OPT_HOG_MIN_RUN_US },
-	{ "help",          no_argument,       NULL, 'h' },
-	{ NULL, 0, NULL, 0 },
-};
-
-struct knobs {
-	__u32 slice_us;
-	__u32 slice_e_pct;
-	__u32 quantum_us;
-	__u32 budget_mul;
-	__u32 replenish_div;
-	__u32 cluster_wait_slices;
-	__u32 idle_pick;
-	__u32 revoke;
-	__u32 revoke_min_us;
-	__u32 fd_dispatch;
-	__u32 tie_k;
-	__u32 neutral_prior;
-	__u32 cpuperf;
-	__u32 sync_local;
-	__u32 sync_wait_us;
-	__u32 revoke_hog_us;
-	__u32 wake_preempt;
-	__u32 hog_slices;
-	__u32 hog_min_run_us;
-};
-
-#define IDLE_PICK_AUTO 0xffu
-
-static const char *const idle_pick_names[] = {
-	[IDLE_PICK_PSCAN] = "pscan",
-	[IDLE_PICK_CORE]  = "core",
-};
-
-static const char *const cpuperf_names[] = {
-	[CPUPERF_MAX]  = "max",
-	[CPUPERF_UTIL] = "util",
-};
-
-static void
-apply_knobs(struct scx_A1349 *skel, const struct knobs *k, __u32 idle_pick)
-{
-	skel->rodata->slice_p_ns          = (__u64)k->slice_us * 1000;
-	skel->rodata->slice_e_pct         = k->slice_e_pct;
-	skel->rodata->quantum_ns          = (__u64)k->quantum_us * 1000;
-	skel->rodata->budget_mul          = k->budget_mul;
-	skel->rodata->replenish_div       = k->replenish_div;
-	skel->rodata->cluster_wait_slices = k->cluster_wait_slices;
-	skel->rodata->idle_pick           = idle_pick;
-	skel->rodata->revoke_neg          = k->revoke != 0;
-	skel->rodata->revoke_min_ns       = (__u64)k->revoke_min_us * 1000;
-	skel->rodata->fd_dispatch         = k->fd_dispatch != 0;
-	skel->rodata->tie_k               = k->tie_k;
-	skel->rodata->neutral_prior       = k->neutral_prior != 0;
-	skel->rodata->cpuperf_mode        = k->cpuperf;
-	skel->rodata->sync_local          = k->sync_local != 0;
-	skel->rodata->sync_wait_ns        = (__u64)k->sync_wait_us * 1000;
-	skel->rodata->revoke_hog_ns       = (__u64)k->revoke_hog_us * 1000;
-	skel->rodata->wake_preempt        = k->wake_preempt != 0;
-	skel->rodata->hog_slices          = k->hog_slices;
-	skel->rodata->hog_min_run_ns      = (__u64)k->hog_min_run_us * 1000;
-}
-
-static void
-usage(const char *prog)
-{
-	fprintf(stderr,
-		"Usage: %s [-p COST_P] [-e COST_E] [-v] [-h] [OPTIONS]\n"
-		"\n"
-		"  -p COST_P   per-quantum cost on tier 0 (default %u)\n"
-		"  -e COST_E   per-quantum cost on the slowest tier (default:\n"
-		"              auto-derive cost_p * cap_k / cap_0 to keep γ = σ)\n"
-		"  -v          print event counters every 5 s (always on exit)\n"
-		"\n"
-		"  --slice-us N       tier-0 dispatch slice, µs (default %u)\n"
-		"  --slice-e-pct N    slice on slower tiers, %% of the tier-0\n"
-		"                     slice (default %u)\n"
-		"  --quantum-us N     φ length quantum, µs; wait bounds are in\n"
-		"                     quanta (default: --slice-us)\n"
-		"  --budget-mul N     budget cap B_max = weight · N (default %u)\n"
-		"  --replenish-div N  budget += sleep_ns · weight / N (default %u)\n"
-		"  --cluster-wait N   tier DSQ wait bound, quanta (default %u)\n"
-		"  --idle-pick MODE   wake-up CPU pick: pscan = lowest idle CPU of\n"
-		"                     the fastest tiers, core = idle core by tier,\n"
-		"                     SMT/wake-affine aware (default: core, or\n"
-		"                     pscan when SMT is active%s)\n"
-		"  --revoke 0|1       end a φ<=0 task's slice at the tick when a\n"
-		"                     bid >= 0 this CPU would serve waits (default %u)\n"
-		"  --revoke-min-us N  minimum run before revocation (default %u)\n"
-		"  --fd-dispatch 0|1  serve bids >= 0 of other tiers before work that\n"
-		"                     bids less (default %u)\n"
-		"  --tie-k N          prefer, among the head and the next N\n"
-		"                     entries, one whose wake hint is this CPU:\n"
-		"                     equal bids in tier DSQs; 0 = off, max 7\n"
-		"                     (default %u)\n"
-		"  --neutral-prior 0|1  new tasks start with length 0 instead of\n"
-		"                     one quantum (default %u)\n"
-		"  --revoke-hog-us N  a task short by its burst history is revocable\n"
-		"                     only after N µs of live burst (default and 0:\n"
-		"                     two quanta)\n"
-		"  --sync-local 0|1   WAKE_SYNC wake-up with no idle CPU runs next\n"
-		"                     on the waker's CPU unless a queued task has\n"
-		"                     waited longer than --sync-wait-us; the\n"
-		"                     waker's slice is capped to that bound\n"
-		"                     (default %u)\n"
-		"  --sync-wait-us N   bound for --sync-local, µs (default %u)\n"
-		"  --wake-preempt 0|1 an established SCHED_NORMAL wake-up that\n"
-		"                     bids >= 0 preempts a CPU running a sustained hog past\n"
-		"                     hog-min-run-us (default %u)\n"
-		"  --hog-slices N     burst/EWMA length in quanta to classify as a\n"
-		"                     sustained hog (default %u)\n"
-		"  --hog-min-run-us N minimum uninterrupted run (µs) before a hog CPU\n"
-		"                     can be preempted (default %u)\n"
-		"  --cpuperf MODE     max = leave cpuperf at maximum, util = set it\n"
-		"                     from CPU utilisation (schedutil) (default %s)\n"
-		"  --cpu-cap SPEC     override CPU capacities: LIST=CAP[,LIST=CAP],\n"
-		"                     LIST = N or N-M joined by '+', CAP 1..1024,\n"
-		"                     e.g. 0-5=489,6-9=1024\n"
-		"  --tier-gap-pct N   new tier below N %% of the tier's top\n"
-		"                     capacity (default 90)\n"
-		"  --max-tiers N      merge slower tiers beyond N, 1..%u (default %u)\n"
-		"  --topology         print the detected topology and exit\n"
-		"\n"
-		"Pure VCG auction scheduler for heterogeneous CPUs (A1349 s4+).\n"
-		"No virtual time / no EEVDF — tasks are ranked by their bid\n"
-		"  e = min(φ_κ, B − cost),  φ_κ = v − c_κ · l\n"
-		"and a winner pays the runner-up's bid, never less than 0, plus\n"
-		"c_κ per quantum of CPU time.  Tasks that wait --cluster-wait\n"
-		"quanta move to AUCTION_DSQ_AGED, which is served oldest first.\n",
-		basename((char *)prog), COST_P_DEF,
-		SLICE_P_US_DEF, SLICE_E_PCT_DEF, BUDGET_MUL_DEF,
-		REPLENISH_DIV_DEF, CLUSTER_WAIT_SLICES_DEF,
-		"", REVOKE_DEF, REVOKE_MIN_US_DEF,
-		FD_DISPATCH_DEF, TIE_K_DEF, NEUTRAL_PRIOR_DEF, SYNC_LOCAL_DEF,
-		SYNC_WAIT_US_DEF, WAKE_PREEMPT_DEF,
-		HOG_SLICES_DEF, HOG_MIN_RUN_US_DEF, "max", MAX_TIERS, MAX_TIERS);
-}
-
-static bool
-same_tiers(const struct a1349_topo *a, const struct a1349_topo *b)
-{
-	if (a->nr_cpus != b->nr_cpus || a->nr_tiers != b->nr_tiers)
-		return false;
-	for (int c = 0; c < a->nr_cpus && c < A1349_TOPO_MAX_CPUS; c++)
-		if (a->online[c] != b->online[c] || a->tier[c] != b->tier[c])
-			return false;
-	return true;
-}
-
-static bool
-bad_cost_e(const struct a1349_topo *t, __u32 cost_p, __u32 cost_e,
-	   bool cost_e_user)
-{
-	if (!cost_e_user || t->nr_tiers < 2 || (cost_e && cost_e < cost_p))
-		return false;
-	fprintf(stderr,
-		"Error: need cost_p > cost_e > 0 "
-		"(tier 0 must be strictly more expensive).\n");
-	return true;
-}
-
-static bool
-parse_mode(const char *s, const char *const *names, unsigned int n,
-	   __u32 *out)
-{
-	for (unsigned int i = 0; i < n; i++)
-		if (names[i] && !strcmp(s, names[i])) {
-			*out = i;
-			return true;
-		}
-	return false;
 }
 
 int
 main(int argc, char **argv)
 {
+	enum { OPT_KNOB = 256, OPT_CPU_CAP = OPT_KNOB + K_NR, OPT_TOPOLOGY };
+	struct option opts[K_NR + 4] = {
+		{ "cpu-cap", required_argument, NULL, OPT_CPU_CAP },
+		{ "topology", no_argument, NULL, OPT_TOPOLOGY },
+		{ "help", no_argument, NULL, 'h' },
+	};
+	struct a1349_topo_opts topts = { .root = getenv("A1349_SYSFS_ROOT") };
+	static struct a1349_topo topo, now;
+	bool verbose = false, topo_only = false, failed;
+	int changed;
 	struct scx_A1349 *skel;
-	struct bpf_link   *link;
-	int                opt;
-	__u32              cost_p = COST_P_DEF;
-	__u32              cost_e = 0;
-	bool               cost_e_user = false;
-	bool               verbose = false;
-	bool               topo_only = false;
-	bool               topo_changed;
-	__u32              idle_pick;
-	char               err[256];
-	unsigned int       refresh_tick;
-	__u64              ecode;
-	bool               ejected;
-	struct a1349_topo_opts topts = {
-		.root         = getenv("A1349_SYSFS_ROOT"),
-		.cpu_cap      = NULL,
-		.tier_gap_pct = 90,
-		.max_tiers    = MAX_TIERS,
-	};
-	static struct a1349_topo topo, now_topo;
-	struct knobs       k = {
-		.slice_us            = SLICE_P_US_DEF,
-		.slice_e_pct         = SLICE_E_PCT_DEF,
-		.quantum_us          = 0,
-		.budget_mul          = BUDGET_MUL_DEF,
-		.replenish_div       = REPLENISH_DIV_DEF,
-		.cluster_wait_slices = CLUSTER_WAIT_SLICES_DEF,
-		.idle_pick           = IDLE_PICK_AUTO,
-		.revoke              = REVOKE_DEF,
-		.revoke_min_us       = REVOKE_MIN_US_DEF,
-		.fd_dispatch         = FD_DISPATCH_DEF,
-		.tie_k               = TIE_K_DEF,
-		.neutral_prior       = NEUTRAL_PRIOR_DEF,
-		.cpuperf             = CPUPERF_MAX,
-		.sync_local          = SYNC_LOCAL_DEF,
-		.sync_wait_us        = SYNC_WAIT_US_DEF,
-		.wake_preempt        = WAKE_PREEMPT_DEF,
-		.hog_slices          = HOG_SLICES_DEF,
-		.hog_min_run_us      = HOG_MIN_RUN_US_DEF,
-	};
-	__u32             *kp;
+	struct bpf_link *link;
+	char err[256];
+	__u64 ecode, seq;
+	int opt;
 
-	signal(SIGINT,  sigint_handler);
-	signal(SIGTERM, sigint_handler);
+	for (int i = 0; i < K_NR; i++)
+		opts[i + 3] = (struct option){ knobs[i].name, required_argument,
+					       NULL, OPT_KNOB + i };
+	signal(SIGINT, on_signal);
+	signal(SIGTERM, on_signal);
 
-	while ((opt = getopt_long(argc, argv, "p:e:vh", long_opts,
-				  NULL)) != -1) {
-		switch (opt) {
-		case OPT_SLICE_US:      kp = &k.slice_us;            goto knob;
-		case OPT_SLICE_E_PCT:   kp = &k.slice_e_pct;         goto knob;
-		case OPT_QUANTUM_US:    kp = &k.quantum_us;          goto knob;
-		case OPT_BUDGET_MUL:    kp = &k.budget_mul;          goto knob;
-		case OPT_REPLENISH_DIV: kp = &k.replenish_div;       goto knob;
-		case OPT_CLUSTER_WAIT:  kp = &k.cluster_wait_slices; goto knob;
-		case OPT_REVOKE:        kp = &k.revoke;              goto knob;
-		case OPT_REVOKE_MIN_US: kp = &k.revoke_min_us;       goto knob;
-		case OPT_FD_DISPATCH:   kp = &k.fd_dispatch;         goto knob;
-		case OPT_TIE_K:         kp = &k.tie_k;               goto knob;
-		case OPT_NEUTRAL_PRIOR: kp = &k.neutral_prior;       goto knob;
-		case OPT_SYNC_LOCAL:    kp = &k.sync_local;          goto knob;
-		case OPT_SYNC_WAIT_US:  kp = &k.sync_wait_us;        goto knob;
-		case OPT_REVOKE_HOG_US: kp = &k.revoke_hog_us;       goto knob;
-		case OPT_WAKE_PREEMPT:  kp = &k.wake_preempt;        goto knob;
-		case OPT_HOG_SLICES:    kp = &k.hog_slices;          goto knob;
-		case OPT_HOG_MIN_RUN_US: kp = &k.hog_min_run_us;     goto knob;
-		case OPT_TIER_GAP:      kp = &topts.tier_gap_pct;    goto knob;
-		case OPT_IDLE_PICK:
-			if (!parse_mode(optarg, idle_pick_names, 2, &k.idle_pick)) {
-				fprintf(stderr, "Error: bad --idle-pick '%s'.\n",
-					optarg);
+	while ((opt = getopt_long(argc, argv, "vh", opts, NULL)) != -1) {
+		if (opt >= OPT_KNOB && opt < OPT_KNOB + K_NR) {
+			if (!parse_knob(&knobs[opt - OPT_KNOB], optarg))
 				return 1;
-			}
-			break;
-		case OPT_CPUPERF:
-			if (!parse_mode(optarg, cpuperf_names, 2, &k.cpuperf)) {
-				fprintf(stderr, "Error: bad --cpuperf '%s'.\n",
-					optarg);
-				return 1;
-			}
-			break;
-		case OPT_CPU_CAP:
+		} else if (opt == OPT_CPU_CAP) {
 			topts.cpu_cap = optarg;
-			break;
-		case OPT_TOPOLOGY:
+		} else if (opt == OPT_TOPOLOGY) {
 			topo_only = true;
-			break;
-		case OPT_MAX_TIERS:     kp = &topts.max_tiers;
-		knob:
-			if (!parse_u32(optarg, kp)) {
-				fprintf(stderr, "Error: bad value '%s'.\n", optarg);
-				return 1;
-			}
-			break;
-		case 'p':
-			if (!parse_u32(optarg, &cost_p)) {
-				fprintf(stderr, "Error: bad -p value '%s'.\n", optarg);
-				return 1;
-			}
-			break;
-		case 'e':
-			if (!parse_u32(optarg, &cost_e)) {
-				fprintf(stderr, "Error: bad -e value '%s'.\n", optarg);
-				return 1;
-			}
-			cost_e_user = true;
-			break;
-		case 'v':
+		} else if (opt == 'v') {
 			verbose = true;
-			break;
-		default:
+		} else {
 			usage(argv[0]);
-			return opt != 'h';
+			return opt == 'h' ? 0 : 1;
 		}
 	}
-
-	if (!k.quantum_us)
-		k.quantum_us = k.slice_us;
-	if (!k.revoke_hog_us)
-		k.revoke_hog_us = 2 * k.quantum_us;
-
-	if (!cost_p || cost_p > 1000000) {
-		fprintf(stderr, "Error: need 0 < cost_p <= 1000000.\n");
+	topts.tier_gap_pct = knobs[K_TIER_GAP_PCT].val;
+	topts.max_tiers    = knobs[K_MAX_TIERS].val;
+	if (libbpf_num_possible_cpus() > (int)MAX_CPUS) {
+		fprintf(stderr, "Error: more than %u possible CPUs\n", MAX_CPUS);
 		return 1;
-	}
-	if (k.slice_us < 100 || k.slice_us > 500000 ||
-	    k.quantum_us < 100 || k.quantum_us > 500000 ||
-	    !k.slice_e_pct || k.slice_e_pct > 1000 ||
-	    !k.budget_mul || k.budget_mul > 1000000 ||
-	    !k.replenish_div || !k.cluster_wait_slices ||
-	    k.revoke > 1 || k.fd_dispatch > 1 ||
-	    k.neutral_prior > 1 || k.tie_k > 7 || k.sync_local > 1 ||
-	    !k.sync_wait_us || k.sync_wait_us > 500000 ||
-	    !k.revoke_min_us || k.revoke_hog_us > 10000000 ||
-	    k.wake_preempt > 1 ||
-	    !k.hog_slices || k.hog_slices > MAX_CONTRACT_LENGTH ||
-	    !topts.tier_gap_pct || topts.tier_gap_pct > 100 ||
-	    !topts.max_tiers || topts.max_tiers > MAX_TIERS) {
-		fprintf(stderr,
-			"Error: need 100 <= slice-us, quantum-us <= 500000, "
-			"0 < slice-e-pct <= 1000, 0 < budget-mul <= 1000000, "
-			"0 < tier-gap-pct <= 100, 1 <= max-tiers <= %u, "
-			"1 <= hog-slices <= %u, "
-			"tie-k <= 7, sync-wait-us <= 500000, "
-			"revoke-hog-us <= 10000000, 0/1 switches, "
-			"all other knobs > 0.\n",
-			MAX_TIERS, MAX_CONTRACT_LENGTH);
-		return 1;
-	}
-
-	if (a1349_topo_detect(&topts, &topo, err, sizeof(err))) {
-		fprintf(stderr, "Error: topology: %s\n", err);
-		return 1;
-	}
-	if (bad_cost_e(&topo, cost_p, cost_e, cost_e_user))
-		return 1;
-	if (topo_only) {
-		print_topology(&topo, cost_p, cost_e, cost_e_user);
-		return 0;
 	}
 
 restart:
-	topo_changed = false;
-	skel = scx_A1349__open();
-	SCX_BUG_ON(!skel, "Failed to open BPF skeleton");
-
-	skel->struct_ops.auction_ops->hotplug_seq = scx_hotplug_seq();
+	seq = scx_hotplug_seq();
 	if (a1349_topo_detect(&topts, &topo, err, sizeof(err))) {
 		fprintf(stderr, "Error: topology: %s\n", err);
-		scx_A1349__destroy(skel);
 		return 1;
 	}
-	if (bad_cost_e(&topo, cost_p, cost_e, cost_e_user)) {
-		scx_A1349__destroy(skel);
-		return 1;
-	}
+	print_config(&topo);
+	if (topo_only)
+		return 0;
+
+	skel = scx_A1349__open();
+	SCX_BUG_ON(!skel, "Failed to open BPF skeleton");
+	skel->struct_ops.auction_ops->hotplug_seq = seq;
 	SCX_ENUM_INIT(skel);
-	idle_pick = k.idle_pick != IDLE_PICK_AUTO ? k.idle_pick :
-		    topo.smt_active == 1 ? IDLE_PICK_PSCAN : IDLE_PICK_CORE;
-	apply_knobs(skel, &k, idle_pick);
-
+	configure(skel, &topo);
 	SCX_OPS_LOAD(skel, auction_ops, scx_A1349, uei);
-
-	/*
-	 * Order matters: the topology data must be in place before attach so
-	 * that auction_init() observes consistent config the moment the
-	 * struct_ops becomes active.
-	 */
-	if (apply_topology(skel, &topo, cost_p, cost_e, cost_e_user)) {
-		fprintf(stderr, "Error: map update failed: %s\n",
-			strerror(errno));
-		scx_A1349__destroy(skel);
-		return 1;
-	}
-	print_topology(&topo, cost_p, cost_e, cost_e_user);
-
-	printf("scx_A1349: slice_us=%u slice_e_pct=%u quantum_us=%u "
-	       "budget_mul=%u replenish_div=%u cluster_wait=%u idle_pick=%s "
-	       "revoke=%u revoke_min_us=%u revoke_hog_us=%u fd_dispatch=%u "
-	       "tie_k=%u neutral_prior=%u sync_local=%u sync_wait_us=%u "
-	       "wake_preempt=%u hog_slices=%u "
-	       "hog_min_run_us=%u cpuperf=%s\n",
-	       k.slice_us, k.slice_e_pct, k.quantum_us, k.budget_mul,
-	       k.replenish_div, k.cluster_wait_slices,
-	       idle_pick_names[idle_pick], k.revoke, k.revoke_min_us,
-	       k.revoke_hog_us, k.fd_dispatch, k.tie_k, k.neutral_prior,
-	       k.sync_local, k.sync_wait_us, k.wake_preempt,
-	       k.hog_slices, k.hog_min_run_us, cpuperf_names[k.cpuperf]);
-
 	link = SCX_OPS_ATTACH(skel, auction_ops, scx_A1349);
-
-	printf("scx_A1349 auction scheduler attached.  Ctrl+C exits.\n");
+	printf("scx_A1349: attached\n");
 	fflush(stdout);
 
-	refresh_tick = 0;
-	while (!exit_req && !UEI_EXITED(skel, uei)) {
+	changed = 0;
+	for (unsigned int s = 1; !exit_req && !UEI_EXITED(skel, uei); s++) {
 		sleep(1);
-		if ((++refresh_tick % 5) == 0) {
-			if (!a1349_topo_detect(&topts, &now_topo, err,
-					       sizeof(err)) &&
-			    !a1349_topo_equal(&topo, &now_topo)) {
-				if (!same_tiers(&topo, &now_topo)) {
-					printf("scx_A1349: topology changed, "
-					       "re-attaching\n");
-					topo_changed = true;
-					break;
-				}
-				if (!apply_topology(skel, &now_topo, cost_p,
-						    cost_e, cost_e_user)) {
-					topo = now_topo;
-					print_topology(&topo, cost_p, cost_e,
-						       cost_e_user);
-				}
-			}
-			if (verbose)
-				print_stats(skel, topo.nr_tiers);
+		if (s % 5)
+			continue;
+		if (verbose)
+			print_stats(skel);
+		if (!a1349_topo_detect(&topts, &now, err, sizeof(err)) &&
+		    !a1349_topo_equal(&topo, &now))
+			changed++;
+		else
+			changed = 0;
+		if (changed == 2) {
+			printf("scx_A1349: topology changed, re-attaching\n");
+			break;
 		}
 	}
 
-	/*
-	 * An exit recorded before we detach came from the kernel (watchdog,
-	 * runtime error, hotplug); a user unregister is only recorded inside
-	 * bpf_link__destroy().
-	 */
-	ejected = UEI_EXITED(skel, uei);
-
-	print_stats(skel, topo.nr_tiers);
+	failed = UEI_EXITED(skel, uei) && skel->data->uei.kind >= EXIT_KIND_ERROR;
+	print_stats(skel);
 	bpf_link__destroy(link);
 	ecode = UEI_REPORT(skel, uei);
 	scx_A1349__destroy(skel);
-
-	if ((topo_changed || UEI_ECODE_RESTART(ecode)) && !exit_req)
+	if ((changed == 2 || UEI_ECODE_RESTART(ecode)) && !exit_req)
 		goto restart;
-
-	return ejected ? 1 : 0;
+	return failed;
 }
