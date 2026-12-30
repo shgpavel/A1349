@@ -7,7 +7,7 @@ cp -al ~/dev/git/math/.lake/packages .lake/packages   # or: lake exe cache get
 lake build
 ```
 
-`A1349/Model.lean` holds the definitions: `m_κ`, `cost`, `φ`, the implementation's `φImpl`, eq. (single-unit-payment), the action/reward of one decision slot, and `BellmanSol`, a bounded Bellman solution for an arbitrary transition kernel. `A1349/Claims.lean` holds the claims. `A1349/V2/` is the hardened spec the next scheduler refactor implements.
+`A1349/Model.lean` holds the definitions: `m_κ`, `cost`, `φ`, the implementation's `φImpl`, eq. (single-unit-payment), the action/reward of one decision slot, and `BellmanSol`, a bounded Bellman solution for an arbitrary transition kernel. `A1349/Claims.lean` holds the claims. `A1349/V2/` is the hardened spec the next scheduler refactor implements. `A1349/V3/` is the spec of the current scheduler, aged bids; it uses neither the thesis model nor v2.
 
 | Claim (line in s4 `main.tex`) | Verdict | Theorem |
 |---|---|---|
@@ -101,3 +101,63 @@ Assumed, not proved:
 With the default constants and `D = 121 ms` the bound is `741 + 121·m` ms, below the 30 s watchdog for `m ≤ 241`.
 
 Not covered: the exact dynamic MDP (Banach, Clarke payments ≥ 0).
+
+## v3 spec
+
+This is the model of `scx_A1349.bpf.c` as it is now. It proves how long a queued task can wait and how much CPU time it gets, whatever the other tasks do.
+
+**Rules**
+
+- **Key.** Every waiting task has a key, a point in time. Its bid at time `t` is `t − key`, so a bid grows while the task waits, and the smallest key is the highest bid. The key is computed once per wait.
+- **Charge.** Work costs `κ·100/w` per unit for weight `w`. A task that wakes up at `a` gets the key `a + h`, where `h` is the charge for 0, half a slice or a slice of work, by its predicted burst. A stint from `T` to `t` that cost `x` moves the key to `max(key, T) + x`, kept in `[t, t + C]`. `C` is the charge of a full slice.
+- **Classes.** A hog is a task with a burst, predicted or running, of at least two slices of work at nice 0 (a quarter slice if it has never slept). All others are short. Among the waiting tasks it may run, a CPU serves the short one with the smallest key, and a hog only if there is no short one.
+- **Turns.** A hog whose key has passed is overdue. On each CPU it gets a turn before the waiting short tasks once per `P`, two slices.
+- **Previous task.** It stays on the CPU if its new key is smaller than that of the task chosen, but a hog never stays when a short task was chosen.
+- **Per-CPU kernel threads** are charged nothing and are never hogs: `C = 0`, so their key is the time they start to wait.
+
+`S` is the slice (`slice_ns`, 20 ms) and `κ` is 5, so `C = 5S` at nice 0. On a CPU of speed `v` (1 on the fastest tier) slices and `P` take `1/v` times longer.
+
+### Results
+
+| Claim | Theorem | Code |
+|---|---|---|
+| for work up to a slice the charge is between 0 and `C`; it is at most `(κ·100/w)·s` for work `s` | `charge_bounds` | `charge` |
+| a new key is in `[t, t + C]` | `requeue_bounds` | `requeue_key` |
+| the budget `B = C − max(key − t, 0)` is a token bucket: waiting `Δ` gives `min(C, B + Δ)`; a stint of length `r` and cost `x` gives `B + r − x`, kept in `[0, C]` | `budget_wait`, `budget_run`, `bid_eq_budget` | `requeue_key`, `auction_running` |
+| preemption is neutral while no clamp binds: two stints cost what one costs, if the first charge is not capped and the second starts before the key is overdue again | `split_eq` | same |
+| the order of two bids never changes, so a fixed DSQ key runs the auction; the winner's margin is constant | `bid_le_iff`, `surplus_static` | `scx_bpf_dsq_insert_vtime` |
+| if the second-highest bid were charged, reporting the true handicap would be optimal. The code measures work instead | `truthful` | none |
+| serving the shorter of two adjacent stints first lowers the total wait by the difference of the lengths | `totalStart_swap` | why `h` grows with the burst |
+| key order minimises the largest bid at completion | `key_order_minmax` | why waiting counts |
+| at fixed throughput the waits before tiny and long stints have a fixed sum: ranking only moves time between them | `closed_loop` | what benchmarks can show |
+| a CPU of an overdue task `i` serves `i` or a task of its class with no larger key. Exceptions: turns, if `i` is short; less than `P` after a turn, if `i` is a hog | `Step.overtake` | `auction_dispatch` |
+| a short task leaves the queue by `key + m·(D + E)`, if `E < P` | `short_bound` | `auction_dispatch`, `auction_tick` |
+| a hog leaves the queue by `key + m·(P + D)` | `long_bound` | `auction_dispatch` |
+| a task that always wants to run and leaves within `B` of each key gets at least `σ/(c·σ + B)` of a CPU, `c = max(κ·100/w, 1)`, `σ` its shortest stint | `service_floor` | `requeue_key` |
+| the hypotheses can be met, for both classes | `exTrace_wait` | none |
+
+`D` is the longest time between two dispatches of a CPU, `E` the same after a turn. `m` is any number above `N/r`: `r` CPUs may run the task, and `N` tasks of its class with no larger key compete for them once its key has passed. Tasks may arrive for ever, and preemption, dequeues, renice and affinity changes may happen at any time.
+
+### Bounds
+
+At nice 0 on the fastest tier, `D` is about `S` for a waiting short task and `2S` for a hog, and `E` is at most about `S/4 + S`. These are read off the code, not measured, and leave out a few ticks (1 ms) per `m`.
+
+| | From the start of the wait | `S` = 20 ms, `κ` = 5 |
+|---|---|---|
+| short task | `(κ + 9/4·m)·S` | 100 + 45·m ms |
+| hog | `(κ + 4·m)·S` | 100 + 80·m ms |
+| share of a hog that runs only in turns, `σ = S/4` | `1/(κ + 16·m)` | 1/21 at `m = 1` |
+
+### How the budget of the thesis reappears
+
+`C − max(key − t, 0)` is the thesis's `B_i^t`, stored as a time, so nothing has to be replenished. Four things differ. It refills at rate 1 for every task, and weight enters through the price of work and through `C`. It refills whenever time passes, not only during sleep. A stint costs its measured work, not a second price, and a task without budget can still run if nobody bids more. And sleep drops the debt, since `wake_key` starts afresh. So the budget does not limit a task that sleeps between tiny bursts; the bounds above protect the others from it.
+
+### Assumed, not proved
+
+- **`D`.** The kernel calls `ops.dispatch` only when the slice is used up and the local DSQ is empty. Only hogs can be preempted by a wake-up; the new task's slice then comes on top. A task of weight below 50 becomes a hog within its slice, so a chain of such wake-ups can make `D` longer. Sync handoffs bypass the queues until a task the CPU may run is overdue by `3/2·S`.
+- **`E < P`.** The first tick after `S/4` ends a turn (`claim_waiter`) if one of the first 8 tasks of the pinned or the shared queue may run on that CPU. If not, the hog runs its whole slice, and with a wake-up at the end of it `E` can reach `P`.
+- **Atomic dispatch.** Another CPU can take a task between the comparison of the keys and the move. The hog's turn is then used up; the next one comes after `P`.
+- **Scan limit.** After `SCAN_MAX = 8` entries it may not run, a CPU uses the key of the eighth, a lower bound. This matters only for a pinned short task: its CPU may then take a later task from the shared queue first.
+- **A dispatched task runs** before it queues again; only then does it get a new key.
+- **Prediction.** The bounds hold for any predicted burst. A wrong one costs order, not liveness.
+- **Stint length.** `S/4` is guaranteed only in a turn. Any other hog can be preempted after `MIN_RUN`, 0.5 ms.
